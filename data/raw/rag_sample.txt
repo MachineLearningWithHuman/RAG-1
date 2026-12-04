@@ -1,0 +1,27 @@
+Enterprise Inventory Forecasting System
+
+The inventory forecasting system predicts future product demand
+across retail stores and distribution centers.
+
+The system uses historical sales data, promotions, seasonality,
+product attributes and external variables.
+
+LightGBM is used as the primary forecasting algorithm.
+
+The forecasting pipeline runs daily and generates demand
+predictions for the next 30 days.
+
+Snowflake is used as the central data warehouse.
+
+The system processes approximately 100,000 SKUs across
+1,000 retail locations.
+
+The evaluation metrics include Mean Absolute Error (MAE),
+Root Mean Squared Error (RMSE), and Weighted Absolute
+Percentage Error (WAPE).
+
+Inventory optimization uses demand forecasts, safety stock,
+lead times and service-level targets.
+
+The system helps reduce stockouts, excess inventory
+and operational costs.

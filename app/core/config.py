@@ -1,0 +1,92 @@
+"""Typed runtime settings read from the environment (.env)."""
+
+import os
+from dataclasses import dataclass
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}.") from None
+
+    if value <= 0:
+        raise RuntimeError(f"{name} must be greater than 0, got {value}.")
+
+    return value
+
+
+def _optional_positive_int(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    return _positive_int(name, 0)
+
+
+@dataclass(frozen=True)
+class Settings:
+    QDRANT_URL: str = os.getenv("QDRANT_URL", "http://localhost:6333")
+    # Seconds before a Qdrant request fails instead of hanging the API.
+    QDRANT_TIMEOUT_SECONDS: int = _positive_int("QDRANT_TIMEOUT_SECONDS", 10)
+    # Seconds before an Ollama LLM call fails; generation is slow, so
+    # keep this well above the Qdrant timeout.
+    OLLAMA_TIMEOUT_SECONDS: int = _positive_int("OLLAMA_TIMEOUT_SECONDS", 60)
+
+    DATABASE_URL: str | None = os.getenv("DATABASE_URL")
+    # Seconds to wait for a new PostgreSQL connection (libpq connect_timeout).
+    POSTGRES_CONNECT_TIMEOUT_SECONDS: int = _positive_int(
+        "POSTGRES_CONNECT_TIMEOUT_SECONDS", 5
+    )
+
+    # Overall time budget for one /query request (retrieval, reranking
+    # and generation). Keep it above OLLAMA_TIMEOUT_SECONDS.
+    QUERY_DEADLINE_SECONDS: int = _positive_int("QUERY_DEADLINE_SECONDS", 90)
+
+    # Durable storage for uploaded files, read later by the ingestion
+    # worker. Relative paths resolve against the project root.
+    UPLOAD_STORAGE_DIR: str = os.getenv("UPLOAD_STORAGE_DIR", "data/uploads")
+
+    # Ingestion worker: a job's lease is renewed by a heartbeat while it
+    # is processed; a job whose lease expires (worker crashed) is picked
+    # up again. Attempts include crash recoveries.
+    INGESTION_MAX_ATTEMPTS: int = _positive_int("INGESTION_MAX_ATTEMPTS", 3)
+    INGESTION_LEASE_SECONDS: int = _positive_int("INGESTION_LEASE_SECONDS", 120)
+    INGESTION_POLL_SECONDS: int = _positive_int("INGESTION_POLL_SECONDS", 2)
+    INGESTION_RETRY_BASE_SECONDS: int = _positive_int(
+        "INGESTION_RETRY_BASE_SECONDS", 30
+    )
+
+    # /ready: timeout of the Ollama probe, and how long probe results
+    # are reused before PostgreSQL, Qdrant and Ollama are checked again.
+    READINESS_CHECK_TIMEOUT_SECONDS: int = _positive_int(
+        "READINESS_CHECK_TIMEOUT_SECONDS", 3
+    )
+    READINESS_CACHE_SECONDS: int = _positive_int("READINESS_CACHE_SECONDS", 10)
+
+    # /metrics access. With a token, scrapers must send
+    # "Authorization: Bearer <token>". Without one, only clients on this
+    # machine (loopback) may read /metrics.
+    METRICS_BEARER_TOKEN: str | None = os.getenv("METRICS_BEARER_TOKEN") or None
+
+    # Port for an ingestion worker's own /metrics (prometheus_client
+    # HTTP server). Unset: the worker exposes no metrics. Each worker
+    # on one host needs its own port (--metrics-port overrides this).
+    INGESTION_WORKER_METRICS_PORT: int | None = _optional_positive_int(
+        "INGESTION_WORKER_METRICS_PORT"
+    )
+    # Loopback by default; set to the address your Prometheus reaches,
+    # and firewall the port to the monitoring network.
+    INGESTION_WORKER_METRICS_HOST: str = os.getenv(
+        "INGESTION_WORKER_METRICS_HOST", "127.0.0.1"
+    )
+
+
+settings = Settings()

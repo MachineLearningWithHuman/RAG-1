@@ -1,0 +1,37 @@
+[
+  {
+    "id": "Q001",
+    "question": "Which algorithm is used for demand forecasting?",
+    "answerable": true,
+    "relevant_start_indices": [0],
+    "reference_answer": "LightGBM is the primary forecasting algorithm."
+  },
+  {
+    "id": "Q002",
+    "question": "How many SKUs and locations are supported?",
+    "answerable": true,
+    "relevant_start_indices": [409],
+    "reference_answer": "Approximately 100,000 SKUs across 1,000 retail locations."
+  },
+  {
+    "id": "Q003",
+    "question": "What are the evaluation metrics?",
+    "answerable": true,
+    "relevant_start_indices": [409],
+    "reference_answer": "MAE, RMSE and WAPE."
+  },
+  {
+    "id": "Q004",
+    "question": "What is the purpose of inventory optimization?",
+    "answerable": true,
+    "relevant_start_indices": [409],
+    "reference_answer": "Reduce stockouts, excess inventory and operational costs."
+  },
+  {
+    "id": "Q005",
+    "question": "Which database handles customer authentication?",
+    "answerable": false,
+    "relevant_start_indices": [],
+    "reference_answer": "The available documents do not specify this."
+  }
+]

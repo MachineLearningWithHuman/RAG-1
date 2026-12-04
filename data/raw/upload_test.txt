@@ -1,0 +1,4 @@
+Document Upload API Test
+
+The inventory platform uses demand forecasting
+to improve replenishment decisions.
