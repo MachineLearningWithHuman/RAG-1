@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Multi-tenant RAG system. FastAPI backend (`app/api/main.py`) with JWT auth, RBAC and tenant isolation; an ingestion worker (`app/workers/ingestion_worker.py`) that indexes uploads from a PostgreSQL job queue; Streamlit UI (`app/ui/streamlit_app.py`); Ollama (`llama3.1:8b`, `nomic-embed-text`) for LLM and embeddings; Qdrant for hybrid (dense + BM25) vectors; PostgreSQL as the source of truth for tenants, users, sessions, documents, versions, ingestion jobs, feedback, evaluations and audit events. Deployed with Docker Compose behind Nginx (`deployment/`), monitored with Prometheus, evaluated with RAGAS, released through an MLflow-recorded gate.
+Multi-tenant RAG system. FastAPI backend (`app/api/main.py`) with JWT auth, RBAC and tenant isolation; an ingestion worker (`app/workers/ingestion_worker.py`) that indexes uploads from a PostgreSQL job queue; Streamlit UI (`app/ui/streamlit_app.py`); Ollama (`llama3.1:8b`, `nomic-embed-text`) for LLM and embeddings; Qdrant for hybrid (dense + BM25) vectors; PostgreSQL as the source of truth for tenants, users, sessions, documents, versions, ingestion jobs, feedback, evaluations and audit events. Deployed with Docker Compose behind Nginx (`deployment/`), monitored with Prometheus, evaluated with RAGAS (judge `RAGAS_JUDGE_MODEL`, schema-constrained, temperature 0; recorded in the snapshot), released through an MLflow-recorded gate.
 
 ## Environment
 
@@ -12,6 +12,7 @@ Multi-tenant RAG system. FastAPI backend (`app/api/main.py`) with JWT auth, RBAC
 - `requirements.txt` is a Windows `pip freeze` (CRLF). Linux builds (`Dockerfile.api`, CI) drop `pywin32` and `python-magic-bin`, add `python-magic==0.4.27` plus apt `libmagic1`, and use `--extra-index-url https://download.pytorch.org/whl/cpu` for CPU torch. Version constraints that matter: `ragas>=0.4.4`, `qdrant-client==1.15.1`, `huggingface-hub<2.0`.
 - Git repository; remote `origin` is https://github.com/MachineLearningWithHuman/RAG-1 (public). Commit or push only when asked.
 - Runtime config is in `.env` (git-ignored; never print or commit it). `.env.example` lists every variable. Required: `JWT_SECRET_KEY` (import-time error without it), `DATABASE_URL`, `CORS_ALLOWED_ORIGINS` (startup RuntimeError if it contains `*`). `EVALUATION_TENANT_ID` is the dedicated synthetic `rag-eval` tenant. `LANGSMITH_ENDPOINT` must match the account region (`https://aws.api.smith.langchain.com`).
+- **Use `127.0.0.1`, not `localhost`,** in local URLs (`DATABASE_URL`, `QDRANT_URL`, `OLLAMA_BASE_URL`, `API_URL`): Windows tries IPv6 first and every new connection waits seconds.
 - **Secrets from files:** `app/__init__.py` calls `app/core/secrets.py:load_secret_files()` before anything else. For `JWT_SECRET_KEY`, `POSTGRES_PASSWORD`, `LANGSMITH_API_KEY` and `METRICS_BEARER_TOKEN`, `<NAME>_FILE` sets `<NAME>` from a file, and `POSTGRES_PASSWORD` is inserted into a password-less `DATABASE_URL`.
 - **Settings:** typed settings live in `app/core/config.py` (frozen `settings` dataclass).
   - `APP_ENV` (`development`/`staging`/`production`; falls back to `APP_ENVIRONMENT`), `DEBUG`, `LOG_LEVEL`.

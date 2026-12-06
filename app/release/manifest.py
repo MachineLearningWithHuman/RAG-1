@@ -38,6 +38,7 @@ SNAPSHOT_FIELDS = (
     "evaluation_code_sha256", "ragas_version", "llm", "llm_digest",
     "embedding", "embedding_digest", "embedding_dimension", "reranker",
     "reranker_revision", "retrieval_config", "top_k",
+    "judge", "judge_digest", "judge_config",
 )
 
 
@@ -142,8 +143,12 @@ def reproducibility_snapshot(*, dataset_path, top_k: int) -> dict:
     from app.observability.prompt_versioning import prompt_sha256
     from app.retrieval.orchestration_config import RetrievalConfig
 
+    from app.evaluation.ragas_models import JUDGE_CONFIG
+
     models = ollama_models(
-        settings.OLLAMA_BASE_URL, [settings.LLM_MODEL, settings.EMBEDDING_MODEL],
+        settings.OLLAMA_BASE_URL,
+        list(dict.fromkeys([settings.LLM_MODEL, settings.EMBEDDING_MODEL,
+                            settings.RAGAS_JUDGE_MODEL])),
     )
     return {
         **git_state(),
@@ -162,6 +167,11 @@ def reproducibility_snapshot(*, dataset_path, top_k: int) -> dict:
         "reranker_revision": huggingface_revision(settings.RERANKER_MODEL),
         "retrieval_config": asdict(RetrievalConfig.from_settings()),
         "top_k": top_k,
+        # The judge scores the answers: a different judge (or decoding
+        # setup) makes scores incomparable.
+        "judge": settings.RAGAS_JUDGE_MODEL,
+        "judge_digest": models[settings.RAGAS_JUDGE_MODEL]["digest"],
+        "judge_config": dict(JUDGE_CONFIG),
     }
 
 

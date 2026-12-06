@@ -122,11 +122,11 @@ The most important settings:
 |---|---|---|
 | `APP_ENV` | `development` | Deployment stage: `development`, `staging` or `production`. Sets `DEBUG` and the default `LOG_LEVEL`. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
-| `GENERATOR_MODEL` / `LLM_MODEL` | `llama3.1:8b` | Answer generation. `GENERATOR_MODEL` wins when both are set; `LLM_MODEL` also selects the RAGAS judge. |
+| `GENERATOR_MODEL` / `LLM_MODEL` | `llama3.1:8b` | Answer generation. `GENERATOR_MODEL` wins when both are set; `RAGAS_JUDGE_MODEL` (default: the generator) selects the RAGAS judge; it is recorded in every report. |
 | `EMBEDDING_MODEL` | `nomic-embed-text` | Dense embeddings (768 dimensions) |
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cross-encoder reranker |
 | `QDRANT_URL` | `http://localhost:6333` | Vector store |
-| `DATABASE_URL` | `postgresql+psycopg://raguser:raguser@localhost:5433/ragdb` | PostgreSQL. **Port 5433**, see [Troubleshooting](#18-troubleshooting) |
+| `DATABASE_URL` | `postgresql+psycopg://raguser:raguser@127.0.0.1:5433/ragdb` | PostgreSQL. **Port 5433**, see [Troubleshooting](#18-troubleshooting) |
 | `JWT_SECRET_KEY` | *(generated, see below)* | Signs access tokens. Required; the API will not start without it. |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:8501` | Comma-separated browser origins. `*` is rejected at startup. |
 | `API_URL` | `http://localhost:8000` | Where the Streamlit UI finds the API. Docker Compose sets `http://api:8000`. |
@@ -159,7 +159,7 @@ docker compose -f deployment/docker-compose.yml -f deployment/docker-compose.ove
 | Service | Container | Address |
 |---|---|---|
 | Qdrant 1.18.3 | `rag-qdrant` | REST `http://localhost:6333` (dashboard at `/dashboard`), gRPC `6334` |
-| PostgreSQL 17 | `rag-postgres` | `localhost:5433`, database `ragdb`, user `raguser` |
+| PostgreSQL 17 | `rag-postgres` | `127.0.0.1:5433`, database `ragdb`, user `raguser` |
 
 The override file publishes these ports on `127.0.0.1` for development only. Data is kept in the Docker volumes `deployment_qdrant_data` and `deployment_postgres_data`. `down` keeps the data; `down -v` **deletes it**.
 
@@ -469,7 +469,7 @@ The script uploads through `POST /ingest` and processes the jobs with the worker
 python -m scripts.run_evaluation [--save-baseline] [--limit N] [--dataset PATH]
 ```
 
-It runs every question through the real pipeline and scores answers with RAGAS 0.4.4 (faithfulness, answer relevancy, context precision and recall; `llama3.1:8b` as judge). It then adds citation validity, abstention correctness, median and p95 latency, and the error rate. The report, written to `reports/evaluation/runs/<id>.json`, records a **reproducibility snapshot**:
+It runs every question through the real pipeline and scores answers with RAGAS 0.4.4 (faithfulness, answer relevancy, context precision and recall). The judge (`RAGAS_JUDGE_MODEL`, default the generator) answers with schema-constrained JSON at temperature 0, and the models are loaded into Ollama before the timed questions start. It then adds citation validity, abstention correctness, median and p95 latency, and the error rate. The report, written to `reports/evaluation/runs/<id>.json`, records a **reproducibility snapshot**:
 
 - git commit and number of uncommitted changes;
 - prompt SHA-256 and dataset SHA-256;
@@ -582,7 +582,9 @@ Actions are pinned to commit SHAs.
 
 | Symptom | Cause and fix |
 |---|---|
-| `password authentication failed for user "raguser"` | A native Windows PostgreSQL service is answering on port 5432. Use `localhost:5433` in `DATABASE_URL`. |
+| `password authentication failed for user "raguser"` | A native Windows PostgreSQL service is answering on port 5432. Use `127.0.0.1:5433` in `DATABASE_URL`. |
+| Every request to the local API, worker or tests is seconds slower than expected; `test_concurrent_queries_all_succeed_and_run_in_parallel` or `test_killed_worker_job_is_recovered_and_fenced` fail on timing | `localhost` in `.env` makes Windows try IPv6 `::1` first, while the published Docker ports and Ollama listen on IPv4 only: each new connection waits up to its connect timeout. Use `127.0.0.1` in `DATABASE_URL`, `QDRANT_URL`, `OLLAMA_BASE_URL` and `API_URL`. |
+| RAGAS judge errors `InstructorRetryException` (missing fields) | The judge must use schema-constrained decoding (`app/evaluation/ragas_models.py`, `Mode.JSON_SCHEMA`); plain JSON mode lets small models echo the schema. |
 | `No module named 'app'` | Run scripts as modules from the project root: `python -m scripts.create_admin`. |
 | API fails at startup mentioning `JWT_SECRET_KEY` or CORS | Set the secret ([section 4](#4-configuration)); list explicit origins instead of `*`. |
 | Uploads stay `queued` | No ingestion worker is running ([section 8](#8-run-the-api-worker-and-ui)). |
@@ -642,5 +644,5 @@ reports/          Evaluation runs (git-ignored), baselines and release records
 - When `/query` times out, its thread finishes, or hits its per-service timeout, in the background.
 - Behind Nginx, the Streamlit server calls the API itself. Sign-ins through the UI therefore share the frontend container's address for rate limiting.
 - The FastAPI docs page (`/docs`) does not work through the `/api/` prefix; use it directly on the API in development.
-- The evaluation judge is the same 8B model as the generator, so RAGAS scores are noisy. Small differences are not meaningful; the comparison script reports confidence intervals for this reason.
+- The evaluation judge defaults to the same 8B model as the generator, so RAGAS scores are noisy. Small differences are not meaningful; the comparison script reports confidence intervals for this reason.
 - `app/hybrid_retrieval.py` and `scripts/ingest_hybrid.py` are older code paths without the tenant filter. Do not use them.

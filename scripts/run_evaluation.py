@@ -77,7 +77,7 @@ def build_run_metadata(config: EvaluationConfig) -> dict:
             "llm": snapshot["llm"],
             "embedding": snapshot["embedding"],
             "reranker": snapshot["reranker"],
-            "judge": settings.LLM_MODEL,
+            "judge": snapshot["judge"],
         },
         # Named version plus a hash, so an unbumped prompt edit shows.
         "prompt_version": snapshot["prompt_version"],
@@ -90,12 +90,37 @@ def build_run_metadata(config: EvaluationConfig) -> dict:
 
 # Entry point ---------------------------------------------------------------
 
+def warm_up_models(timeout: float = 600.0) -> None:
+    """Load the generator, judge and embedding models into Ollama first.
+
+    A cold load of llama3.1:8b (partly on CPU) took longer than the
+    query-rewrite and generation timeouts, so the run's first question
+    failed as an Ollama outage. Loading is setup, not query latency:
+    it is done here, outside the timed samples, with its own long
+    timeout. Raises if Ollama cannot load a model.
+    """
+
+    import httpx
+
+    from app.core.config import settings
+
+    base = settings.OLLAMA_BASE_URL.rstrip("/")
+    for model in dict.fromkeys([settings.LLM_MODEL, settings.RAGAS_JUDGE_MODEL]):
+        # An empty prompt only loads the model.
+        httpx.post(f"{base}/api/generate", json={"model": model, "prompt": "", "keep_alive": "60m"},
+                   timeout=timeout).raise_for_status()
+    httpx.post(f"{base}/api/embed",
+               json={"model": settings.EMBEDDING_MODEL, "input": "warm-up", "keep_alive": "60m"},
+               timeout=timeout).raise_for_status()
+
+
 def run_rag_evaluation(
     *, dataset: str | None = None, limit: int | None = None, save_baseline: bool = False,
 ) -> tuple[dict, EvaluationConfig]:
     """Run the whole evaluation; returns (report, config)."""
 
     config = EvaluationConfig.from_env(dataset_path=dataset)
+    warm_up_models()
     orchestrator = EvaluationOrchestrator(
         config=config,
         dataset_loader=build_dataset_loader(),

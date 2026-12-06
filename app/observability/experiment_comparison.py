@@ -42,6 +42,7 @@ _SAMPLE_VALUE = {
 MAJOR_VARIABLES = (
     "llm", "llm_digest", "prompt_sha256", "embedding", "embedding_digest",
     "reranker", "reranker_revision", "retrieval_config", "top_k",
+    "judge", "judge_digest", "judge_config",
 )
 
 

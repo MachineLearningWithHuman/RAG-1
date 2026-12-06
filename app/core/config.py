@@ -112,6 +112,17 @@ class Settings:
         "RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
     )
 
+    # RAGAS judge (offline evaluation only). Defaults to the generator
+    # model; a different judge makes scores incomparable with earlier
+    # runs, so it is part of the reproducibility snapshot.
+    RAGAS_JUDGE_MODEL: str = (
+        os.getenv("RAGAS_JUDGE_MODEL")
+        or os.getenv("GENERATOR_MODEL")
+        or os.getenv("LLM_MODEL", "llama3.1:8b")
+    )
+    RAGAS_JUDGE_MAX_TOKENS: int = _positive_int("RAGAS_JUDGE_MAX_TOKENS", 1024)
+    RAGAS_JUDGE_TIMEOUT_SECONDS: int = _positive_int("RAGAS_JUDGE_TIMEOUT_SECONDS", 300)
+
     QDRANT_URL: str = os.getenv("QDRANT_URL", "http://localhost:6333")
     # Seconds before a Qdrant request fails instead of hanging the API.
     QDRANT_TIMEOUT_SECONDS: int = _positive_int("QDRANT_TIMEOUT_SECONDS", 10)

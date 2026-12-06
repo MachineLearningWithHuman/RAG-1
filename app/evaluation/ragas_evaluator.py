@@ -26,16 +26,25 @@ METRIC_NAMES = (
 )
 
 
+# Floating-point slack: RAGAS averages and cosine similarities land on
+# values such as 1.0000000000000002. Those are 1.0, not invalid scores.
+SCORE_TOLERANCE = 1e-9
+
+
 def _finite_score(value):
-    """A float in [0, 1], or raise ValueError."""
+    """A float in [0, 1], or raise ValueError.
+
+    Values within SCORE_TOLERANCE of the range are rounding error and
+    are clamped onto it; anything further outside is still rejected.
+    """
     if value is None or isinstance(value, bool):
         raise ValueError(f"non-numeric score {value!r}")
     value = float(value)
     if not math.isfinite(value):
         raise ValueError(f"non-finite score {value}")
-    if not 0.0 <= value <= 1.0:
+    if not -SCORE_TOLERANCE <= value <= 1.0 + SCORE_TOLERANCE:
         raise ValueError(f"score {value} outside [0, 1]")
-    return value
+    return min(1.0, max(0.0, value))
 
 
 class RAGASEvaluator:
