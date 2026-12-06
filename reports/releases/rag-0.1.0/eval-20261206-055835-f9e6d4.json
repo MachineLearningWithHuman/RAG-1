@@ -1,0 +1,116 @@
+{
+  "release_id": "rag-0.1.0",
+  "decided_at": "2026-12-06T06:02:10.089092+00:00",
+  "approved": false,
+  "mlflow_run_id": "16edc116fb284a0ca68c5b4a46164d43",
+  "evaluation_report": "reports\\evaluation\\runs\\latest.json",
+  "decision": {
+    "approved": false,
+    "checks": {
+      "absolute_quality": {
+        "passed": false,
+        "thresholds": {
+          "faithfulness": 0.85,
+          "answer_relevancy": 0.8,
+          "context_precision": 0.8,
+          "context_recall": 0.8,
+          "citation_validity": 1.0,
+          "abstention_correctness": 1.0
+        }
+      },
+      "regression": {
+        "passed": false,
+        "status": "no_baseline"
+      },
+      "integrity": {
+        "passed": false
+      },
+      "evaluation": {
+        "passed": false,
+        "sample_count": 4,
+        "failed_sample_count": 0,
+        "evaluation_id": "eval-20261206-055835-f9e6d4"
+      },
+      "security_tests": {
+        "passed": true,
+        "tests": 49,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      }
+    },
+    "reasons": [
+      "absolute_quality: faithfulness: 0.333 < 0.850",
+      "absolute_quality: answer_relevancy: 0.140 < 0.800",
+      "absolute_quality: context_precision: 0.667 < 0.800",
+      "absolute_quality: context_recall: 0.333 < 0.800",
+      "absolute_quality: abstention_correctness: 0.500 < 1.000",
+      "regression: no baseline to compare against",
+      "integrity: git working tree: 23 uncommitted change(s) under app, scripts, prompts, config; the commit does not identify the code",
+      "integrity: evaluation.dataset_version: manifest pins 'v1', system has '1.0'",
+      "integrity: evaluation ran on uncommitted code",
+      "evaluation: 4 samples < 20",
+      "evaluation: evaluation status 'failed'"
+    ]
+  },
+  "manifest": {
+    "release_id": "rag-0.1.0",
+    "environment": "development",
+    "generator": {
+      "provider": "ollama",
+      "name": "llama3.1:8b",
+      "digest": "46e0c10c039e019119339687c3c1757cc81b9da49709a3b3924863ba87ca666e"
+    },
+    "embedding": {
+      "name": "nomic-embed-text",
+      "dimension": 768,
+      "digest": "0a109f422b47e3a30ba2b10eca18548e944e8a23073ee3f3e947efcf3c45e59f",
+      "model_dimension": 768,
+      "collection": "enterprise_knowledge_hybrid",
+      "collection_dimension": 768
+    },
+    "reranker": {
+      "name": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+      "revision": "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+    },
+    "retrieval": {
+      "method": "hybrid_rrf",
+      "candidate_k": 10,
+      "final_k": 3,
+      "config": {
+        "enable_query_rewriting": true,
+        "enable_routing": false,
+        "default_strategy": "hybrid",
+        "enable_multi_query": true,
+        "multi_query_count": 3,
+        "retrieval_k": 10,
+        "multi_query_k": 10,
+        "enable_reranking": true,
+        "rerank_k": 3,
+        "enable_compression": true,
+        "max_context_chars": 6000,
+        "rrf_constant": 60,
+        "max_parallel_queries": 4
+      }
+    },
+    "prompt": {
+      "name": "rag_prompt_v1",
+      "version": "1",
+      "sha256": "5db503b7b708ff84aed6bd94232f50bf5116288b7ed2439b024e3d25787001ee"
+    },
+    "evaluation": {
+      "dataset_version": "v1",
+      "status": "failed",
+      "evaluation_id": "eval-20261206-055835-f9e6d4",
+      "report_dataset_version": "1.0",
+      "dataset_path": "data/evaluation/golden_dataset.jsonl",
+      "dataset_sha256": "ae706c6b6b5f6229fb5f7f69b0a58b4993185dfb47046f3f489c9feb9f85bbbb",
+      "code_sha256": "31ba38f0d535433721f48dcefe7464c4dbfa2172efd1f7754da97b6af1f23459",
+      "ragas_version": "0.4.4"
+    },
+    "code": {
+      "git_commit": "df6c24ea7c465b6c8b159c88b269a7caaf7b529b",
+      "git_dirty_files": 23
+    }
+  }
+}

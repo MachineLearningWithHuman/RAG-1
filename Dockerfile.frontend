@@ -1,0 +1,24 @@
+FROM python:3.14-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+
+# The UI only talks HTTP to the API: no models, no database drivers.
+COPY requirements-frontend.txt .
+RUN pip install -r requirements-frontend.txt
+
+RUN useradd --create-home --uid 10001 app
+COPY app/ui ./app/ui
+USER app
+
+EXPOSE 8501
+
+CMD ["streamlit", "run", "app/ui/streamlit_app.py", \
+     "--server.address=0.0.0.0", \
+     "--server.port=8501", \
+     "--server.headless=true", \
+     "--browser.gatherUsageStats=false"]

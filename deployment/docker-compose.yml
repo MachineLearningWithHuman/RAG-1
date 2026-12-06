@@ -1,28 +1,209 @@
+# Enterprise RAG deployment.
+#
+#   development (default; docker-compose.override.yml is applied too):
+#     docker compose -f deployment/docker-compose.yml -f deployment/docker-compose.override.yml up -d
+#     (from this folder: docker compose up -d)
+#   staging / production (no override: no database ports, approved image):
+#     APP_ENV=production APP_IMAGE_TAG=<approved tag> \
+#       docker compose -f deployment/docker-compose.yml up -d
+#
+# Services: nginx (only public entry point) -> frontend (Streamlit) and
+# api (FastAPI); worker (ingestion jobs); postgres; qdrant; prometheus
+# (scrapes api and workers, evaluates deployment/prometheus/alerts.yml). Ollama runs
+# on the host (host.docker.internal).
+#
+# Networks:
+#   public   nginx                         ports published here only
+#   backend  nginx, frontend, api           internal (no outside traffic)
+#   data     api, worker, postgres, qdrant  internal
+#   egress   api, worker                    reach host Ollama, model downloads
+#   monitoring  prometheus, api, worker     internal; Prometheus scrapes here
+# The worker needs egress for Ollama embeddings, so it is on "egress",
+# not "backend": the frontend and Nginx cannot reach it.
+#
+# Secrets are files under deployment/secrets/ (git-ignored), mounted at
+# /run/secrets/. Non-secret configuration is per stage: env/<APP_ENV>.env.
+#
+# The project name stays "deployment" so the existing volumes
+# (deployment_postgres_data, deployment_qdrant_data) are reused.
+
+name: deployment
+
+x-app: &app
+  build:
+    context: ..
+    dockerfile: Dockerfile.api
+  image: rag-app:${APP_IMAGE_TAG:-dev}
+  env_file:
+    - env/${APP_ENV:-development}.env
+  environment:
+    APP_ENV: ${APP_ENV:-development}
+    # No password in the URL: it is read from the postgres_password secret.
+    DATABASE_URL: postgresql+psycopg://raguser@postgres:5432/ragdb
+    POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    JWT_SECRET_KEY_FILE: /run/secrets/jwt_secret_key
+    METRICS_BEARER_TOKEN_FILE: /run/secrets/metrics_bearer_token
+    QDRANT_URL: http://qdrant:6333
+    UPLOAD_STORAGE_DIR: /app/data/uploads
+  secrets:
+    - postgres_password
+    - jwt_secret_key
+    - metrics_bearer_token
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    # API and worker must see the same uploaded files.
+    - uploaded-documents:/app/data/uploads
+    - model-cache:/home/app/.cache
+  depends_on:
+    postgres:
+      condition: service_healthy
+    qdrant:
+      condition: service_started
+  restart: unless-stopped
+
 services:
-  qdrant:
-    image: qdrant/qdrant:latest
-    container_name: rag-qdrant
-    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.28
+    container_name: rag-nginx
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "${HTTP_PORT:-80}:80"
     volumes:
-      - qdrant_data:/qdrant/storage
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    networks:
+      - public
+      - backend
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: Dockerfile.frontend
+    image: rag-frontend:${APP_IMAGE_TAG:-dev}
+    environment:
+      # Compose service name: inside this container localhost is itself.
+      API_URL: http://api:8000
+    expose:
+      - "8501"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    expose:
+      - "8000"
+    healthcheck:
+      # Liveness only: dependencies are /health/ready's job.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - backend
+      - data
+      - egress
+      - monitoring
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.ingestion_worker"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://raguser@postgres:5432/ragdb
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      JWT_SECRET_KEY_FILE: /run/secrets/jwt_secret_key
+      QDRANT_URL: http://qdrant:6333
+      UPLOAD_STORAGE_DIR: /app/data/uploads
+      # Worker metrics for Prometheus, on the internal monitoring network.
+      INGESTION_WORKER_METRICS_PORT: "9101"
+      INGESTION_WORKER_METRICS_HOST: 0.0.0.0
+    networks:
+      - data
+      - egress
+      - monitoring
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: rag-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    secrets:
+      - metrics_bearer_token
+    networks:
+      - monitoring
+    restart: unless-stopped
 
   postgres:
     image: postgres:17
     container_name: rag-postgres
-    restart: unless-stopped
     environment:
       POSTGRES_DB: ragdb
       POSTGRES_USER: raguser
-      POSTGRES_PASSWORD: raguser
-    ports:
-      # Host port 5433: a native Windows PostgreSQL service already owns 5432
-      - "5433:5432"
+      # Used only when the data volume is first initialised.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U raguser -d ragdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - data
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.18.3
+    container_name: rag-qdrant
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - data
+    restart: unless-stopped
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt
+  jwt_secret_key:
+    file: ./secrets/jwt_secret_key.txt
+  metrics_bearer_token:
+    file: ./secrets/metrics_bearer_token.txt
 
 volumes:
-  qdrant_data:
   postgres_data:
+  qdrant_data:
+  uploaded-documents:
+  model-cache:
+  prometheus-data:
+
+networks:
+  public:
+    driver: bridge
+  backend:
+    driver: bridge
+    internal: true
+  data:
+    driver: bridge
+    internal: true
+  egress:
+    driver: bridge
+  monitoring:
+    driver: bridge
+    internal: true

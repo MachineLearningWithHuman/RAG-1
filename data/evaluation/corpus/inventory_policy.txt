@@ -1,0 +1,15 @@
+Halvorsen Supply Co. Inventory Policy (synthetic evaluation document, version 3.2)
+
+ABC classification. Every SKU is classified each quarter by its share of annual consumption value. Class A SKUs make up the top 80 percent of consumption value, class B SKUs the next 15 percent, and class C SKUs the remaining 5 percent.
+
+Service level targets. The target cycle service level is 98 percent for class A SKUs, 95 percent for class B SKUs and 90 percent for class C SKUs.
+
+Safety stock. Safety stock is calculated as the service-level z-score multiplied by the standard deviation of demand during the replenishment lead time. For class A SKUs the z-score used is 2.05.
+
+Reorder point. The reorder point of a SKU equals the average daily demand multiplied by the supplier lead time in days, plus the safety stock.
+
+Review cadence. Class A SKUs are reviewed weekly, every Monday. Class B SKUs are reviewed every two weeks. Class C SKUs are reviewed monthly.
+
+Excess stock. Any SKU holding more than 180 days of forward cover is flagged as excess stock and is reviewed by the inventory control team for markdown or transfer.
+
+Policy ownership. The inventory policy is owned by the Director of Inventory Planning and is reviewed once a year in January.

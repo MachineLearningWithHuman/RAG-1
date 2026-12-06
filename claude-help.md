@@ -2,7 +2,7 @@
 
 A record of the work Claude Code did on this project: what you asked for, which files were changed, why, and where the changes now sit in the code.
 
-> **About line numbers.** The project is not under git, so there are no diffs of past edits. The line numbers below are where each change sits **in the files today**, taken from the current code. Many files were edited several times, and code you wrote from your own specs sits alongside Claude's changes in the same files.
+> **About line numbers.** Sessions 1 to 10 predate git, so there are no diffs of those edits; from session 12 on, `git log` has the history. The line numbers below are where each change sits **in the files today**, taken from the current code. Many files were edited several times, and code you wrote from your own specs sits alongside Claude's changes in the same files.
 
 ---
 
@@ -241,6 +241,105 @@ Each step lists what you asked for, then what was done.
 **"update the 3 relevent md files":**
 - Updated `README.md`, `CLAUDE.md` and this file for the timeout, deadline and settings work.
 
+### 11. Retrieval pipeline: rewriting, routing, compression, orchestration
+
+**Settings vs. environment variables** (two `test_query_rewriter` failures):
+- Cause: `settings` had no `LLM_MODEL`. Added `LLM_MODEL` and `OLLAMA_BASE_URL` to `app/core/config.py`.
+
+**Query rewriting (your spec):** the rewritten query drives retrieval and reranking; the answer is generated from the original question.
+- `app/retrieval/query_rewriter.py`: settings-based `ChatOllama` with a `client_kwargs` timeout; rules against placeholders and invented content; `rewrite_with_fallback`.
+
+**"every ChatOllama call…":** every `ChatOllama(...)` now passes `client_kwargs={"timeout": ...}` (the `timeout=` argument is silently ignored).
+
+**Routing (your spec 3.7 to 3.9):**
+- `rule_router.py`, `query_router.py`, `metadata_filter.py` (the filename is resolved against the tenant's PostgreSQL documents; unknown → no results), `retrieval_dispatcher.py`, `multi_query_retriever.py`.
+- `app/evaluation/evaluate_routing.py`. Routing accuracy 5/5 after a prompt fix; off by default.
+
+**Contextual compression (your spec plus 6 production points):**
+- `contextual_compression.py`: sentence windows, tables and code handled, negations and qualifiers kept, one batched cross-encoder call (68 to 189 ms).
+- `evidence_guard.py`: uncited answers become the abstention message.
+
+**Advanced retrieval orchestration (your spec):**
+- `app/retrieval/orchestration_config.py`, `schemas.py` and `orchestrator.py`; RRF; per-stage metrics and spans.
+- `app/evaluation/evaluate_orchestration.py` (experiments A/B/C). Routing plus rewriting cost about 7 s for no quality gain on this corpus.
+
+### 12. Git, GitHub and the evaluation orchestrator
+
+**"commit my progress", "push it to github":**
+- Commits `be9fccd`, `b68626c` and `df6c24e`.
+- Public repository `RAG-1`. `.coverage` (it held local paths) was removed from history with `filter-branch` and is now git-ignored.
+
+**Evaluation orchestrator (your spec; existing files were modified, not duplicated):**
+- New `app/evaluation/orchestrator_config.py`, `rag_service.py` and `orchestrator.py`, plus `scripts/run_evaluation.py`.
+- `ragas_evaluator.py` moved to the RAGAS collections API. Failed samples count as failures.
+
+### 13. LangSmith tracing and release metadata
+
+**LangSmith (your spec):**
+- `app/observability/langsmith_config.py` hides content by default and labels tenants with an opaque HMAC reference.
+- Root trace `enterprise_rag_query`, with stage spans and `PROMPT_VERSION`.
+- `tests/conftest.py` turns tracing off in tests.
+
+**Release metadata to MLflow (your spec):**
+- `app/release/manifest.py`: reproducibility snapshot and integrity checks.
+- `app/release/policy.py`: release decision.
+- `config/rag_release.json` placeholders are filled from the running system.
+- The prompt moved into `prompts/rag_prompt_v1.txt`, which was empty before.
+
+### 14. Experiment comparison, deployment, monitoring and the first release
+
+**Experiment comparison and controlled promotion (your spec):**
+- `app/observability/experiment_comparison.py`: same-dataset check, configuration diff, tolerance-based regression, paired bootstrap CI.
+- `scripts/compare_experiments.py`.
+- `RAG_PROMPT_VERSION` selects a prompt file.
+- `record_promotion()` in `experiment_tracker.py`.
+
+**Unified evaluation contract and release gate (your spec):**
+- `app/observability/evaluation_contract.py` and `release_gate.py`. The gate fails closed and includes the p95 latency and error-rate SLOs.
+- `app/release/pipeline.py` implements `execute_release_pipeline`.
+- `scripts/validate_release.py`. `scripts/run_rag_experiment.py` is now an alias for it.
+- The aggregate gained `latency_p95_ms` and `error_rate`. `RegressionPolicy` gained citation validity and abstention, with tolerance 0.
+
+**CI (your spec):**
+- `.github/workflows/rag-quality.yml`.
+- Unit and security tests on every PR, on Python 3.14 with Postgres 17.
+- An evaluation and release-gate job on a self-hosted runner, never for PRs.
+- Actions are pinned to SHAs.
+- New `app/database/init_all.py`, because no init script created `ingestion_jobs`.
+
+**Streamlit API URL (your spec):** `API_URL` defaults to `http://api:8000`; `.env` sets `http://localhost:8000` for local runs.
+
+**Docker Compose with worker, Nginx, networks, secrets, stages (your specs):**
+- `Dockerfile.api` is shared by the API and the worker. It uses CPU torch, and replaces the Windows-only `pywin32` and `python-magic-bin`.
+- `Dockerfile.frontend`, `requirements-frontend.txt`, `.dockerignore`.
+- `deployment/docker-compose.yml` defines nginx, frontend, api, worker, postgres 17, qdrant 1.18.3 and prometheus.
+  - It keeps the project name `deployment`, so the existing data volumes are reused.
+  - It has five networks, three of them internal, plus file secrets.
+- `docker-compose.override.yml` publishes the data services on loopback for development only.
+- `deployment/env/<stage>.env`, `deployment/nginx/default.conf` (re-resolving upstreams for scaling) and `deployment/secrets/README.md`.
+- New `app/core/secrets.py`, which reads `*_FILE` secrets and inserts the database password into the URL.
+- `APP_ENV`, `DEBUG`, `LOG_LEVEL` and `GENERATOR_MODEL` settings.
+- `/health/live` and `/health/ready` aliases.
+
+**Deployment configuration, preflight, integration tests (your spec):**
+- `scripts/deployment_preflight.py`.
+- `tests/integration/` (opt-in), with the end-to-end workflow, isolation, abstention and feedback.
+
+**Prometheus, tokens, cost, SLOs (your specs):**
+- `deployment/prometheus/prometheus.yml` scrapes with the bearer token and DNS discovery.
+- `alerts.yml` has 7 rules with minimum-volume guards.
+- `app/observability/llm_usage.py`: token counts reported by Ollama, and cost only for hosted models with prices.
+- The existing protected `/metrics` endpoint was kept, not replaced with an open mount.
+
+**Grounded dataset, eval tenant, first release ("do it"):**
+- You chose a new evaluation tenant.
+- Synthetic corpus `data/evaluation/corpus/` (5 documents about a fictional company).
+- `data/evaluation/golden_dataset.jsonl` v2.0 (24 answerable and 6 unanswerable questions). The old 4-record file is replaced.
+- `scripts/setup_evaluation_tenant.py` created tenant `rag-eval` and a synthetic admin, and ingested the corpus through `POST /ingest` and the worker.
+- `.env` now points `EVALUATION_TENANT_ID` at the new tenant; the old KIPI.AI value is kept as a comment.
+
+**"update all the md files":** updated `README.md`, `CLAUDE.md`, this file, `load_tests/README.md` and `deployment/secrets/README.md`.
+
 ---
 
 ## Part 2: Files changed, why, and where
@@ -442,21 +541,34 @@ Each step lists what you asked for, then what was done.
 | `tests/test_deadline.py` | 2 of 2 |
 | Full suite after the deadline work, including the `/query` 504 test | 70 of 70 |
 | Test data left in the database after every run | 0 |
+| Full suite after the release, deployment and monitoring work (session 14) | 372 passed, 1 skipped |
+| Docker images build (`rag-app` 4.1 GB, `rag-frontend` 0.8 GB) | Built |
+| Compose stack: readiness of PostgreSQL, Qdrant and host Ollama from the containers | Ready |
+| `tests/integration` through Nginx (`http://localhost/api`) | 12 passed, 1 skipped (metrics test needs direct API access) |
+| Persistence across `docker compose restart` (docs, jobs, vectors, uploads, Prometheus series) | All unchanged |
+| Scaling `api=2`, `worker=2`: Nginx balancing and Prometheus discovery | 10/10 requests per replica; 4 targets up |
+| Streamlit WebSocket through Nginx | `101 Switching Protocols` |
+| Network segmentation: frontend → postgres, qdrant, worker | All unreachable |
+| Prometheus alert rules (`promtool check rules`) | 7 rules, all inactive |
+| Token metrics | `source="reported"` from Ollama |
+| Deployment preflight | All 4 checks pass |
 
 ## Part 4: Open items
 
 - `/feedback` and `/feedback/analytics` require no sign-in and are not tenant-scoped. The quality dashboard depends on that.
 - `tests/security/test_audit.py` is empty.
 - The tenant-isolation tests don't cover Qdrant retrieval: the test document has no chunks.
-- `requirements.txt` is a UTF-16 `pip freeze` dump with Windows-only pins.
+- `requirements.txt` is a Windows `pip freeze`; the Docker image and CI adapt it for Linux. A clean, platform-neutral requirements file is still missing.
 - `app/hybrid_retrieval.py` and `scripts/ingest_hybrid.py` are legacy, unfiltered code paths. Delete them.
-- `tests/workflows/rag-quality.yml` needs moving to `.github/workflows/`, and it uses Python 3.12.
+- `.github/workflows/rag-quality.yml` is the live workflow. `tests/workflows/rag-quality.yml` and `.github/rag-quality-gate.yml` are older templates GitHub ignores. The workflow hasn't run on GitHub yet, and the release-gate job needs a self-hosted runner labelled `rag-eval`.
 - There are no Alembic migrations.
 - Tenants can only be created with the command-line script.
 - Failed sign-ins for unknown emails have no tenant, so tenant admins can't see them.
 - Qdrant client 1.15.1 and server 1.18.3 are mismatched.
 - Login rate limiting (429) hasn't been re-checked since the login decorator fix.
-- `app/core/dependency_health.py` and `app/database/resilient_repository.py` import `app.database.session`, which doesn't exist; it should be `app.database.connection`.
-- The retry and health helpers (`app/core/retry.py`, `app/retrieval/resilient_qdrant.py`, `app/database/resilient_repository.py`, `app/core/dependency_health.py`) aren't wired into any endpoint yet.
 - When `/query` times out, its worker thread runs on until its per-service timeout.
 - `pytest-asyncio` and `tenacity` aren't listed in a clean `requirements.txt`.
+- Production HTTPS at Nginx, Alertmanager routing, and a secrets manager are not set up; the Compose stack is development-grade.
+- Behind Nginx, UI sign-ins share the frontend container's address for the login rate limit, and `/docs` doesn't work under `/api/`.
+- The RAGAS judge is the generator model (`llama3.1:8b`), so scores are noisy.
+- Integration-test uploads leave their file in the `uploaded-documents` volume (the rows and vectors are deleted).

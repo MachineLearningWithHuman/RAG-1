@@ -1,0 +1,119 @@
+name: RAG Quality Pipeline
+
+# Two jobs:
+# - tests: every pull request and push. Unit tests plus the security
+#   tests against a throwaway PostgreSQL service container. No Ollama,
+#   Qdrant or documents are needed.
+# - release-gate: pushes to main and manual runs only, on a self-hosted
+#   runner that has Ollama, Qdrant, PostgreSQL, MLflow and the
+#   evaluation tenant (GitHub-hosted runners have none of these). It
+#   never runs for pull requests: this repository is public, and a fork's
+#   pull request must not execute code on the self-hosted machine.
+#
+# Third-party actions are pinned to reviewed commit SHAs (tag in the
+# comment), not to mutable version tags.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rag-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ragdb
+          POSTGRES_USER: raguser
+          # Ephemeral CI database, reachable only from this job.
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U raguser -d ragdb"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://raguser:ci-only-password@localhost:5432/ragdb
+      CORS_ALLOWED_ORIGINS: http://localhost
+      LANGSMITH_TRACING: "false"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        # requirements.txt is a Windows pip freeze: same Linux adjustments
+        # as Dockerfile.api (CPU torch, python-magic + libmagic1).
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libmagic1
+          grep -viE '^(pywin32|python-magic-bin)==' requirements.txt > requirements-linux.txt
+          echo "python-magic==0.4.27" >> requirements-linux.txt
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-linux.txt
+
+      - name: Generate a per-run JWT secret
+        run: echo "JWT_SECRET_KEY=$(openssl rand -base64 48 | tr -d '\n')" >> "$GITHUB_ENV"
+
+      - name: Create database tables
+        run: python -m app.database.init_all
+
+      - name: Validate evaluation dataset
+        run: python -c "from app.evaluation.dataset_validator import DatasetValidator as V; r = V().validate('data/evaluation/golden_dataset.jsonl'); print(r['total_records'], 'records'); assert r['valid'], r['errors']"
+
+      - name: Unit and security tests
+        # Integration tests (tests/integration) are opt-in and skip here.
+        run: python -m pytest -q
+
+  release-gate:
+    needs: tests
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, rag-eval]
+    # Required reviewers and the runner's .env are configured on this
+    # GitHub environment.
+    environment: release
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Deployment preflight
+        run: python scripts/deployment_preflight.py
+
+      - name: Run RAG evaluation
+        run: python -m scripts.run_evaluation
+
+      - name: Validate release
+        run: python -m scripts.validate_release
+
+      - name: Upload evaluation and release reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rag-release-reports
+          path: |
+            reports/evaluation/runs/latest.json
+            reports/releases/
+          if-no-files-found: ignore

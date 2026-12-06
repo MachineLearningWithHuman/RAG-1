@@ -1,0 +1,11 @@
+Halvorsen Supply Co. Supplier Lead Times and Terms (synthetic evaluation document)
+
+Brightline Packaging supplies corrugated boxes. Its standard lead time is 12 days and its minimum order quantity is 500 units. Its on-time delivery rate over the last twelve months was 96 percent.
+
+Corvex Metals supplies steel fasteners. Its standard lead time is 35 days and its minimum order quantity is 2,000 units. Its on-time delivery rate over the last twelve months was 88 percent.
+
+Delmar Electronics supplies control boards. Its standard lead time is 49 days because components are shipped by sea, and its minimum order quantity is 100 units. Its on-time delivery rate over the last twelve months was 91 percent.
+
+Supplier scorecards. Supplier scorecards are reviewed quarterly. A supplier whose on-time delivery rate falls below 90 percent for two consecutive quarters is placed on a corrective action plan.
+
+Expedited orders. Expedited shipping may be requested only for class A SKUs and requires approval from the procurement manager.

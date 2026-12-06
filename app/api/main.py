@@ -465,6 +465,13 @@ async def readiness_check():
     }
 
 
+# Kubernetes / Compose style names. Liveness never checks dependencies:
+# a database outage must not make the orchestrator restart the API in a
+# loop. Readiness checks PostgreSQL, Qdrant and Ollama (bounded, cached).
+app.add_api_route("/health/live", health, methods=["GET"], response_model=HealthResponse)
+app.add_api_route("/health/ready", readiness_check, methods=["GET"])
+
+
 # ---------------------------------------------------------
 # Query endpoint
 # ---------------------------------------------------------

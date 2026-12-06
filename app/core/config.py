@@ -31,12 +31,35 @@ def _optional_positive_int(name: str) -> int | None:
     return _positive_int(name, 0)
 
 
+_APP_ENV = (os.getenv("APP_ENV") or os.getenv("APP_ENVIRONMENT") or "development").strip().lower()
+
+
+def _optional_float(name: str) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}.") from None
+    if value < 0:
+        raise RuntimeError(f"{name} must not be negative, got {value}.")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
+    # Deployment stage: development, staging or production. Each stage
+    # has its own configuration file (deployment/env/<stage>.env).
+    APP_ENV: str = _APP_ENV
+    DEBUG: bool = _APP_ENV == "development"
+    LOG_LEVEL: str = os.getenv("LOG_LEVEL") or ("DEBUG" if _APP_ENV == "development" else "INFO")
+
     # Ollama server and the chat model used for generation and query
     # rewriting (same env variables the older modules read directly).
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    LLM_MODEL: str = os.getenv("LLM_MODEL", "llama3.1:8b")
+    # GENERATOR_MODEL is the deployment name; LLM_MODEL is still read.
+    LLM_MODEL: str = os.getenv("GENERATOR_MODEL") or os.getenv("LLM_MODEL", "llama3.1:8b")
 
     # Query rewriting before retrieval: one extra LLM call per /query.
     # The rewritten query drives retrieval and reranking only; the
@@ -77,6 +100,17 @@ class Settings:
     REQUIRE_CITATIONS: bool = os.getenv(
         "REQUIRE_CITATIONS", "true"
     ).strip().lower() in ("1", "true", "yes", "on")
+
+    # Hosted-model prices (USD per million tokens) for cost estimates.
+    # Leave unset for local models (Ollama): no per-token price exists.
+    LLM_PRICE_INPUT_USD_PER_MTOK: float | None = _optional_float("LLM_PRICE_INPUT_USD_PER_MTOK")
+    LLM_PRICE_OUTPUT_USD_PER_MTOK: float | None = _optional_float("LLM_PRICE_OUTPUT_USD_PER_MTOK")
+
+    # Models recorded in traces, evaluation reports and release manifests.
+    EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
+    RERANKER_MODEL: str = os.getenv(
+        "RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    )
 
     QDRANT_URL: str = os.getenv("QDRANT_URL", "http://localhost:6333")
     # Seconds before a Qdrant request fails instead of hanging the API.
@@ -135,3 +169,11 @@ class Settings:
 
 
 settings = Settings()
+
+
+# Validate LangSmith tracing and apply its content policy before any
+# traced run starts: the LangSmith client reads LANGSMITH_HIDE_* once.
+# Raises at import when tracing is on without an API key.
+from app.observability.langsmith_config import validate_langsmith_config  # noqa: E402
+
+LANGSMITH = validate_langsmith_config()

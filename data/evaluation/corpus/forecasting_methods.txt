@@ -1,0 +1,15 @@
+Halvorsen Supply Co. Demand Forecasting Methods (synthetic evaluation document)
+
+Forecasting engine. SKU-level demand forecasts are produced by a LightGBM gradient boosting model trained on 104 weeks of weekly sales history. Features include lagged sales, rolling averages, price, promotion flags and calendar events.
+
+Fallback model. When a SKU has fewer than 26 weeks of sales history, Holt-Winters exponential smoothing is used instead of LightGBM.
+
+Forecast horizon. Forecasts are generated weekly with a horizon of 13 weeks.
+
+Retraining schedule. The LightGBM model is retrained every Sunday night on the latest sales data.
+
+Accuracy measurement. Forecast accuracy is measured with weighted absolute percentage error (WAPE) at the SKU-week level. The accuracy target is a WAPE below 25 percent for class A SKUs.
+
+Forecast bias. Forecast bias is tracked weekly. A bias outside plus or minus 5 percent for four consecutive weeks triggers a model review by the demand planning team.
+
+Intermittent demand. SKUs with intermittent demand, meaning more than 50 percent of weeks with zero sales, are forecast with Croston's method.

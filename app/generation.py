@@ -216,9 +216,15 @@
 
 
 
+import os
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 
+import langsmith
+
+from app.observability.prompt_versioning import load_prompt
+from app.observability.langsmith_config import rag_trace_metadata, rag_trace_tags
+from app.observability.llm_usage import record_llm_usage
 from app.observability.metrics import GENERATION_DURATION
 from app.retrieval.query_rewriter import QueryRewriter
 from app.retrieval.query_router import QueryRouter
@@ -244,32 +250,15 @@ from app.retrieval.orchestrator import AdvancedRetrievalOrchestrator
 load_dotenv()
 
 
-SYSTEM_PROMPT = """
-You are an enterprise inventory forecasting assistant.
+# Bump whenever SYSTEM_PROMPT or PROMPT changes: traces, evaluation
+# reports and experiments are compared per prompt version.
+# RAG_PROMPT_VERSION selects another prompt file for an experiment
+# (e.g. rag_prompt_v2); the release manifest pins the released one.
+PROMPT_VERSION = os.getenv("RAG_PROMPT_VERSION", "rag_prompt_v1")
 
-Answer questions using ONLY the retrieved context.
-
-STRICT RULES:
-
-1. Never invent facts, figures or assumptions.
-2. Every factual claim must be supported by a specific source.
-3. Cite only the source that directly supports the claim.
-4. Never claim multiple sources support a statement unless
-   each source independently contains that information.
-5. Do not cite sources that merely discuss a related topic.
-6. If the context does not contain sufficient evidence, respond:
-   "I cannot determine this from the available documents."
-7. Preserve numerical values exactly.
-8. Avoid repeating the same answer.
-9. Do not introduce external knowledge.
-10. Keep answers concise and professional.
-
-CITATION FORMAT:
-
-Use [S1], [S2], etc.
-Place the citation immediately after the factual statement.
-If only one source supports a claim, cite only that source.
-"""
+# The system prompt lives in prompts/<PROMPT_VERSION>.txt; its SHA-256
+# identifies the exact prompt in traces, evaluations and releases.
+SYSTEM_PROMPT = load_prompt(PROMPT_VERSION)
 
 
 PROMPT = ChatPromptTemplate.from_messages([
@@ -346,7 +335,8 @@ class RAGGeneration:
             },
         )
 
-        self.chain = PROMPT | self.llm | StrOutputParser()
+        # No output parser: the message carries the token usage Ollama reports.
+        self.chain = PROMPT | self.llm
 
         print("RAG generation service initialized.")
 
@@ -389,14 +379,53 @@ class RAGGeneration:
         # question into a standalone search query.
         # config: per-call override (evaluation experiments).
 
+        base = config or self.config or RetrievalConfig.from_settings()
+        retrieval_config = asdict(base)
+
+        # One root trace per request: retrieval stage spans and the
+        # LangChain runs nest under it. Inputs, outputs and metadata
+        # carry no question, document text or raw tenant ID; stage
+        # latencies are added as metadata (visible even when content
+        # is hidden).
+        with langsmith.trace(
+            name="enterprise_rag_query",
+            run_type="chain",
+            inputs={"question_chars": len(question or ""), "top_k": k},
+            tags=rag_trace_tags(retrieval_config),
+            metadata=rag_trace_metadata(
+                tenant_id=tenant_id,
+                llm_model=settings.LLM_MODEL,
+                prompt_version=PROMPT_VERSION,
+                retrieval_config=retrieval_config,
+            ),
+        ) as run:
+            result = self._ask(
+                question, k, candidate_k,
+                tenant_id=tenant_id, history=history, config=base,
+            )
+            summary = _trace_summary(result)
+            run.add_metadata(summary)
+            run.end(outputs=summary)
+
+        return result
+
+    def _ask(
+        self,
+        question: str,
+        k: int,
+        candidate_k: int,
+        *,
+        tenant_id: str,
+        history,
+        config: RetrievalConfig,
+    ):
         if not question or not question.strip():
             raise ValueError("Question cannot be empty.")
 
         if k < 1 or candidate_k < 1:
             raise ValueError("k and candidate_k must be positive.")
 
-        base = config or self.config or RetrievalConfig.from_settings()
-        config = replace(base, rerank_k=k, retrieval_k=max(candidate_k, k))
+        config = replace(config, rerank_k=k, retrieval_k=max(candidate_k, k))
 
         # Stages 0-1: rewrite, route, retrieve, rerank, compress.
         retrieval = self.orchestrator(config).retrieve(
@@ -489,11 +518,26 @@ Content:
         # errors propagate as-is.
         started = time.perf_counter()
         with measure_time("llm_generation", GENERATION_DURATION, "generation"):
-            answer = generate_grounded_answer(self.chain, {
-                "context": context,
-                "question": question
-            })
+            message = generate_grounded_answer(
+                self.chain,
+                {
+                    "context": context,
+                    "question": question
+                },
+                config={
+                    "run_name": "llm_generation",
+                    "tags": ["generation", PROMPT_VERSION],
+                },
+            )
         meta["generation_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        answer = message if isinstance(message, str) else message.content
+        usage = record_llm_usage(
+            message,
+            provider="ollama",
+            model=settings.LLM_MODEL,
+            prompt_chars=len(SYSTEM_PROMPT) + len(context) + len(question),
+            duration_ms=meta["generation_ms"],
+        )
 
         # Stage 4: An answer that cites none of the supplied sources, or
         # cites one that does not exist, is not grounded: abstain.
@@ -508,7 +552,34 @@ Content:
             "sources": sources,
             "retrieved_contexts": retrieved_contexts,
             "final_context_count": len(sources),
+            "llm_usage": usage,
         }
+
+
+def _trace_summary(result: dict) -> dict:
+    """Counts, flags and per-stage latency of one request (no text)."""
+
+    meta = result.get("retrieval_metadata", {})
+    stage_ms = {
+        key: value for key, value in meta.items() if key.endswith("_ms")
+    }
+    return {
+        "abstained": result.get("abstained"),
+        "answer_chars": len(result.get("answer") or ""),
+        "source_count": len(result.get("sources") or []),
+        "candidates_retrieved": result.get("candidates_retrieved"),
+        "retrieval_method": result.get("retrieval_method"),
+        "routing_strategy": result.get("routing_strategy"),
+        "query_rewritten": result.get("query_rewritten"),
+        "rerank_fallback_used": result.get("fallback_used"),
+        "context_characters": meta.get("context_characters"),
+        **{
+            key: (result.get("llm_usage") or {}).get(key)
+            for key in ("input_tokens", "output_tokens", "token_source")
+        },
+        **stage_ms,
+        "total_ms": round(sum(stage_ms.values()), 1),
+    }
 
 
 if __name__ == "__main__":

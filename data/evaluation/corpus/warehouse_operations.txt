@@ -1,0 +1,13 @@
+Halvorsen Supply Co. Warehouse Operations (synthetic evaluation document)
+
+Distribution centers. Halvorsen operates two distribution centers. The Riverside distribution center has 42,000 pallet positions. The Lakeport distribution center has 18,500 pallet positions.
+
+Cycle counting. Class A SKUs are cycle counted monthly, class B SKUs quarterly and class C SKUs twice a year.
+
+Inventory accuracy. The inventory record accuracy target is 99.5 percent, measured as the share of cycle counts that match the system quantity within tolerance.
+
+Stockout escalation. A stockout of any class A SKU must be escalated to the regional operations manager within 4 hours of detection.
+
+Transfers. Stock transfers between the two distribution centers are dispatched every Tuesday and Thursday.
+
+Receiving. Inbound deliveries must be received and put away within 24 hours of arrival at the dock.

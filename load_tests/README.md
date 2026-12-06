@@ -17,7 +17,9 @@ The script is idempotent. It refuses to run if `LOADTEST_EMAIL` belongs to a use
 Start each in its own terminal:
 
 ```powershell
-docker compose -f deployment/docker-compose.yml up -d
+# data services only: the full Compose stack also starts a containerized
+# API and worker, which would compete with the processes measured here
+docker compose -f deployment/docker-compose.yml -f deployment/docker-compose.override.yml up -d postgres qdrant
 .venv\Scripts\python.exe -m uvicorn app.api.main:app --port 8000     # no --reload while measuring
 .venv\Scripts\python.exe -m app.workers.ingestion_worker --metrics-port 9101
 ```

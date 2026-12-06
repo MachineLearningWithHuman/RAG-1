@@ -1,0 +1,52 @@
+
+name: RAG Quality Gate
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  rag-evaluation:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate evaluation dataset
+        run: |
+          python -m app.evaluation.validate_dataset
+
+      - name: Run unit tests
+        run: |
+          python -m pytest tests/ -v
+
+      - name: Run RAG evaluation
+        run: |
+          python -m app.evaluation.run_evaluation
+
+      - name: Run RAG quality gate
+        run: |
+          python -m app.evaluation.run_quality_gate
+
+      - name: Upload evaluation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rag-evaluation-report
+          path: reports/evaluation/

@@ -1,0 +1,47 @@
+# API and ingestion worker: one image, two commands (see
+# deployment/docker-compose.yml). Holds no credentials: secrets are
+# mounted at run time (/run/secrets/*).
+FROM python:3.14-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HOME=/home/app/.cache/huggingface \
+    FASTEMBED_CACHE_PATH=/home/app/.cache/fastembed
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential libmagic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# requirements.txt is a Windows pip freeze: drop Windows-only packages
+# (pywin32; python-magic-bin bundles a Windows libmagic, replaced by
+# python-magic + the system libmagic1), and take the CPU build of torch
+# (no multi-GB CUDA wheels).
+COPY requirements.txt .
+RUN grep -viE '^(pywin32|python-magic-bin)==' requirements.txt > /tmp/requirements-linux.txt \
+    && echo "python-magic==0.4.27" >> /tmp/requirements-linux.txt \
+    && pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+       -r /tmp/requirements-linux.txt
+
+RUN useradd --create-home --uid 10001 app \
+    && mkdir -p /app/data/uploads /home/app/.cache \
+    && chown -R app:app /app/data /home/app/.cache
+
+COPY app ./app
+COPY prompts ./prompts
+COPY config ./config
+COPY scripts ./scripts
+
+USER app
+
+EXPOSE 8000
+
+# --proxy-headers: client addresses (rate limiting, audit) come from
+# Nginx's X-Forwarded-For. The API port is never published, so only
+# Nginx and the frontend can reach it.
+CMD ["uvicorn", "app.api.main:app", \
+     "--host", "0.0.0.0", "--port", "8000", \
+     "--proxy-headers", "--forwarded-allow-ips=*"]

@@ -1,0 +1,13 @@
+Halvorsen Supply Co. Promotions and Seasonality Guidelines (synthetic evaluation document)
+
+Promotion uplift. Promotion uplift is estimated from the average sales lift of the three most recent comparable promotions for the same SKU.
+
+Promotion lead time. Planned promotions must be entered into the planning system at least 8 weeks before the promotion start date, so that replenishment orders can be adjusted.
+
+Peak season. The peak season runs from October through December. Pre-season stock builds for peak season start in August.
+
+Peak season freeze. During peak season, changes to safety stock parameters are frozen and require approval from the Director of Inventory Planning.
+
+New products. Forecasts for new products without sales history are based on a like-item analog: the sales history of a similar existing SKU, scaled by the expected launch volume.
+
+Post-promotion dip. A post-promotion dip of 15 percent below baseline is assumed for the two weeks after a promotion ends.

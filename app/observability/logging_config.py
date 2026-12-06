@@ -45,4 +45,6 @@ def configure_logging():
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)
-    root.setLevel(logging.INFO)
+    from app.core.config import settings
+
+    root.setLevel(settings.LOG_LEVEL)

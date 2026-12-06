@@ -95,6 +95,8 @@
 
 from sentence_transformers import CrossEncoder
 
+from app.core.config import settings
+
 # Tenant- and active-version-aware retriever (the old
 # app/hybrid_retrieval.py searched every tenant's chunks).
 from app.retrieval.hybrid_retrieval import HybridRetriever
@@ -107,7 +109,7 @@ class RAGReranker:
         print("Loading cross-encoder model...")
 
         self.model = CrossEncoder(
-            "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            settings.RERANKER_MODEL,
             device="cpu"
         )
 

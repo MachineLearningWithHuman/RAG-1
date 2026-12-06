@@ -17,3 +17,18 @@ data/uploads/
 .coverage
 .coverage.*
 htmlcov/
+
+# Docker Compose secrets (deployment/secrets/README.md explains them)
+deployment/secrets/*
+!deployment/secrets/README.md
+
+# MLflow local tracking store and artifacts
+mlruns/
+mlflow.db
+mlartifacts/
+
+# Evaluation outputs (baselines and release records are kept)
+evaluation_results.json
+reports/evaluation/runs/
+reports/evaluation/comparisons/
+reports/evaluation/quality_gate/

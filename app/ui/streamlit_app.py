@@ -161,10 +161,18 @@
 
 
 
+import os
+
 import requests
 import streamlit as st
+from dotenv import load_dotenv
 
-API_URL = "http://127.0.0.1:8000"
+load_dotenv()
+
+# Inside Docker Compose, "localhost" is the frontend container itself:
+# the API is reached by its service name. Local runs set
+# API_URL=http://localhost:8000 in .env.
+API_URL = os.getenv("API_URL", "http://api:8000").rstrip("/")
 REQUEST_TIMEOUT = 180
 
 st.set_page_config(

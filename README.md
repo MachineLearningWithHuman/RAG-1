@@ -1,8 +1,8 @@
 # Enterprise RAG Assistant
 
-A multi-tenant retrieval-augmented generation (RAG) system. Users sign in, upload documents, and ask questions answered from their own organization's documents only. Everything runs locally: the LLM and embeddings on Ollama, vectors in Qdrant, and users, documents and audit records in PostgreSQL.
+A multi-tenant retrieval-augmented generation (RAG) system. Users sign in, upload documents, and ask questions answered from their own organization's documents only. Everything runs locally: the LLM and embeddings on Ollama, vectors in Qdrant, and users, documents, jobs and audit records in PostgreSQL.
 
-This guide takes you from an empty machine to a working system, then shows how to use, test and evaluate it.
+This guide covers two ways of running it, a local development setup and the Docker Compose deployment. It then shows how to use, test, evaluate, release and monitor the system.
 
 ---
 
@@ -12,54 +12,61 @@ This guide takes you from an empty machine to a working system, then shows how t
 2. [Prerequisites](#2-prerequisites)
 3. [Installation](#3-installation)
 4. [Configuration](#4-configuration)
-5. [Start the services](#5-start-the-services)
+5. [Start the services (local development)](#5-start-the-services-local-development)
 6. [Create the database tables](#6-create-the-database-tables)
 7. [Create the first administrator](#7-create-the-first-administrator)
-8. [Run the API and the UI](#8-run-the-api-and-the-ui)
+8. [Run the API, worker and UI](#8-run-the-api-worker-and-ui)
 9. [Using the web UI](#9-using-the-web-ui)
 10. [Using the API directly](#10-using-the-api-directly)
 11. [Roles and permissions](#11-roles-and-permissions)
 12. [Security model](#12-security-model)
-13. [Evaluation and the quality gate](#13-evaluation-and-the-quality-gate)
-14. [Running the tests](#14-running-the-tests)
-15. [Observability](#15-observability)
-16. [Troubleshooting](#16-troubleshooting)
-17. [Project layout](#17-project-layout)
-18. [Known limitations](#18-known-limitations)
+13. [Docker Compose deployment](#13-docker-compose-deployment)
+14. [Evaluation, experiments and releases](#14-evaluation-experiments-and-releases)
+15. [Running the tests](#15-running-the-tests)
+16. [Observability and monitoring](#16-observability-and-monitoring)
+17. [CI/CD](#17-cicd)
+18. [Troubleshooting](#18-troubleshooting)
+19. [Project layout](#19-project-layout)
+20. [Known limitations](#20-known-limitations)
 
 ---
 
 ## 1. How it works
 
 ```
- Browser ──► Streamlit UI (:8501) ──► FastAPI (:8000) ──┬──► PostgreSQL (:5433)  users, tenants, sessions,
-                                          │             │                        documents, versions, audit
-                                          │             ├──► Qdrant (:6333)      chunk vectors (dense + BM25)
-                                          │             └──► Ollama (:11434)     embeddings + LLM
-                                          └── JWT auth, RBAC, tenant filter on every query
+ Browser ──► Nginx (:80) ──┬──► Streamlit UI ──► FastAPI ──┬──► PostgreSQL  tenants, users, sessions, documents,
+                           │                     ▲  │      │               versions, ingestion jobs, audit, feedback
+                           └──► /api/ ───────────┘  │      ├──► Qdrant      chunk vectors (dense + BM25)
+                                                    │      └──► Ollama      embeddings + LLM (on the host)
+                         ingestion worker ◄── jobs ─┘
+                         (claims jobs, embeds, writes Qdrant)
 ```
 
-**Uploading a document** (`POST /ingest`):
+In local development you run uvicorn and Streamlit directly, with no Nginx. The Docker deployment is described in [section 13](#13-docker-compose-deployment).
+
+**Uploading a document** (`POST /ingest`, editor or admin):
 
 1. The file is validated: extension, size limit of 20 MB, and the file's actual content signature.
-2. A document record and a new version are created in PostgreSQL, owned by the uploader's organization (tenant).
-3. The text is split into 500-character chunks with 100 characters of overlap. Each chunk is embedded twice: dense with `nomic-embed-text`, sparse with BM25.
-4. The chunks are stored in the Qdrant collection `enterprise_knowledge_hybrid`, tagged with `tenant_id`, `document_id` and `document_version`.
+2. The file is stored, and a document record, a new version and an ingestion job are created in PostgreSQL, owned by the uploader's tenant. The API answers **202** with a `job_id`. Identical content that is already indexed returns 200 with no job. An `Idempotency-Key` header makes retries safe.
+3. An **ingestion worker** claims the job atomically, with a lease and heartbeats. It splits the text into 500-character chunks with 100 characters of overlap, embeds each chunk dense (`nomic-embed-text`) and sparse (BM25), and upserts it into the Qdrant collection `enterprise_knowledge_hybrid`. Each chunk is tagged with `tenant_id`, `document_id` and `document_version`.
+4. If the worker crashes, its lease expires and another worker picks the job up again, up to 3 attempts. A failed version's points are deleted.
 
 Re-uploading a file with the same name creates a new version. Only the active version is searched.
 
 **Asking a question** (`POST /query`):
 
-1. **Hybrid search** combines dense and BM25 retrieval. It always filters to *your tenant* and to *active document versions*, and returns 10 candidates.
-2. **Reranking** uses a cross-encoder (`ms-marco-MiniLM-L-6-v2`) to keep the best `top_k` chunks (default 3).
-3. **Generation:** `llama3.1:8b` writes the answer from those chunks only, with citations.
+1. **Query rewriting** (on by default) turns the question, plus any `conversation_history`, into a standalone search query. The answer is still generated from the original question.
+2. **Routing** (off by default) can pick dense, sparse, hybrid, multi-query or metadata-filtered retrieval. Rules handle the clear cases; an LLM handles the rest.
+3. **Hybrid search** combines dense and BM25 retrieval with RRF. It always filters to *your tenant* and to *active document versions*, and returns 10 candidates.
+4. **Reranking** uses a cross-encoder (`ms-marco-MiniLM-L-6-v2`) to keep the best `top_k` chunks (default 3).
+5. **Contextual compression** (on by default) keeps only the sentences most relevant to the question, within a character budget.
+6. **Generation:** `llama3.1:8b` writes the answer from those chunks only, citing `[S1]`, `[S2]` and so on. An answer that cites no supplied source, or a source that doesn't exist, is replaced by the abstention message *"I cannot determine this from the available documents."*
 
 **Timeouts.** No single slow dependency can hang a request:
 
 - **Per service:** each call has its own limit. Ollama gets 60 seconds, Qdrant 10, and a new PostgreSQL connection 5.
-- **Per question:** the whole pipeline for one question runs in a background worker thread under a 90-second overall limit. When that runs out, the client gets **504 `REQUEST_TIMEOUT`** at once. The worker thread itself stops at the next per-service timeout.
-
-All four values are configurable ([section 4](#4-configuration)).
+- **Per question:** the whole pipeline for one question runs in a background thread under a 90-second overall limit. When that runs out, the client gets **504 `REQUEST_TIMEOUT`** at once.
+- **Outages:** an unreachable Ollama or Qdrant returns **503 `DEPENDENCY_UNAVAILABLE`**.
 
 ---
 
@@ -69,9 +76,9 @@ All four values are configurable ([section 4](#4-configuration)).
 |---|---|
 | Windows 10/11 | Commands below are for PowerShell. The Git Bash equivalents are similar. |
 | Python | **3.14**. Not 3.15: `fastembed` needs `onnxruntime`, which has no Windows build for 3.15 yet. |
-| Docker Desktop | Runs Qdrant and PostgreSQL. |
+| Docker Desktop | Runs PostgreSQL and Qdrant, and the full deployment ([section 13](#13-docker-compose-deployment)). |
 | Ollama | Installed on the host (not in Docker), listening on `http://localhost:11434`. |
-| ~10 GB disk | For the models and the Docker volumes. |
+| ~15 GB disk | For the models, the Docker volumes and the application image (about 4 GB). |
 
 Pull the two Ollama models once:
 
@@ -95,44 +102,41 @@ python -m pip install -r requirements.txt
 
 > If PowerShell refuses to run `Activate.ps1`, either run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or skip activation and call `.venv\Scripts\python.exe` directly in every command below.
 
+`requirements.txt` is a Windows `pip freeze`. Linux builds (the Docker image and CI) drop `pywin32` and `python-magic-bin`, add `python-magic` with the system `libmagic1`, and install the CPU build of torch. `Dockerfile.api` shows how.
+
 The first query downloads the cross-encoder model (~90 MB) and the BM25 model from Hugging Face, so it is slower than the rest.
 
 ---
 
 ## 4. Configuration
 
-All runtime settings live in `.env` in the project root. The file is git-ignored; never commit it. Start from the template:
+Local runtime settings live in `.env` in the project root. The file is git-ignored; never commit it. Start from the template, which lists every variable:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Then fill it in:
+The most important settings:
 
 | Variable | Example | Purpose |
 |---|---|---|
+| `APP_ENV` | `development` | Deployment stage: `development`, `staging` or `production`. Sets `DEBUG` and the default `LOG_LEVEL`. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
-| `LLM_MODEL` | `llama3.1:8b` | Answer generation |
+| `GENERATOR_MODEL` / `LLM_MODEL` | `llama3.1:8b` | Answer generation. `GENERATOR_MODEL` wins when both are set; `LLM_MODEL` also selects the RAGAS judge. |
 | `EMBEDDING_MODEL` | `nomic-embed-text` | Dense embeddings (768 dimensions) |
+| `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cross-encoder reranker |
 | `QDRANT_URL` | `http://localhost:6333` | Vector store |
-| `QDRANT_COLLECTION` | `enterprise_knowledge` | Legacy dense-only collection (the API uses `enterprise_knowledge_hybrid`) |
-| `DATABASE_URL` | `postgresql+psycopg://raguser:raguser@localhost:5433/ragdb` | PostgreSQL. **Port 5433**, see [Troubleshooting](#16-troubleshooting) |
+| `DATABASE_URL` | `postgresql+psycopg://raguser:raguser@localhost:5433/ragdb` | PostgreSQL. **Port 5433**, see [Troubleshooting](#18-troubleshooting) |
 | `JWT_SECRET_KEY` | *(generated, see below)* | Signs access tokens. Required; the API will not start without it. |
-| `JWT_ALGORITHM` | `HS256` | |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | `15` | Access-token lifetime |
-| `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh-token (session) lifetime |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:8501` | Comma-separated browser origins. `*` is rejected at startup. |
-| `OLLAMA_TIMEOUT_SECONDS` | `60` | Seconds before an LLM call fails instead of hanging |
-| `QDRANT_TIMEOUT_SECONDS` | `10` | Seconds before a Qdrant request fails |
-| `POSTGRES_CONNECT_TIMEOUT_SECONDS` | `5` | Seconds to wait when opening a PostgreSQL connection |
-| `QUERY_DEADLINE_SECONDS` | `90` | Overall time limit for one `/query`; keep it above `OLLAMA_TIMEOUT_SECONDS` |
-| `EVALUATION_TENANT_ID` | *(a tenant UUID)* | Tenant whose documents the offline evaluation scripts search |
-| `LANGSMITH_TRACING` | `false` | Set `true` to send traces to LangSmith |
-| `LANGSMITH_API_KEY` | | LangSmith key (only if tracing is on) |
-| `LANGSMITH_PROJECT` | `RAG1` | |
-| `LANGSMITH_ENDPOINT` | `https://api.smith.langchain.com` | Must match your LangSmith region, e.g. `https://aws.api.smith.langchain.com` or `https://eu.api.smith.langchain.com` |
-
-The four timeout settings are optional. When one is missing, its default above applies. When one is set, it must be a positive whole number, or the API refuses to start.
+| `API_URL` | `http://localhost:8000` | Where the Streamlit UI finds the API. Docker Compose sets `http://api:8000`. |
+| `OLLAMA_TIMEOUT_SECONDS`, `QDRANT_TIMEOUT_SECONDS`, `POSTGRES_CONNECT_TIMEOUT_SECONDS`, `QUERY_DEADLINE_SECONDS` | `60`, `10`, `5`, `90` | Timeouts; keep the deadline above the Ollama timeout |
+| `QUERY_REWRITE_ENABLED`, `QUERY_ROUTING_ENABLED`, `CONTEXT_COMPRESSION_ENABLED`, `REQUIRE_CITATIONS` | `true`, `false`, `true`, `true` | Retrieval pipeline switches |
+| `EVALUATION_TENANT_ID` | *(a tenant UUID)* | Tenant whose documents the evaluation searches ([section 14](#14-evaluation-experiments-and-releases)) |
+| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT` | `false`, … | Tracing ([section 16](#16-observability-and-monitoring)). The endpoint must match your account's region. |
+| `LANGSMITH_HIDE_CONTENT` | `true` | Hide questions, documents and answers in traces |
+| `MLFLOW_TRACKING_URI` | `http://127.0.0.1:5000` | MLflow server for release experiments |
+| `METRICS_BEARER_TOKEN` | *(random)* | Required to read `/metrics` from anywhere but this machine |
 
 Generate a strong JWT secret and paste it into `.env`:
 
@@ -140,41 +144,46 @@ Generate a strong JWT secret and paste it into `.env`:
 python -c "import secrets; print(secrets.token_urlsafe(64))"
 ```
 
+**Secrets from files.** For each of `JWT_SECRET_KEY`, `POSTGRES_PASSWORD`, `LANGSMITH_API_KEY` and `METRICS_BEARER_TOKEN`, a `<NAME>_FILE` variable pointing at a file works too. Docker and orchestrator secrets use this. With `POSTGRES_PASSWORD` set, `DATABASE_URL` may leave out the password. See `app/core/secrets.py`.
+
 ---
 
-## 5. Start the services
+## 5. Start the services (local development)
+
+`deployment/docker-compose.yml` defines the whole stack. For development against a local uvicorn, start just the data services:
 
 ```powershell
-docker compose -f deployment/docker-compose.yml up -d
+docker compose -f deployment/docker-compose.yml -f deployment/docker-compose.override.yml up -d postgres qdrant
 ```
 
 | Service | Container | Address |
 |---|---|---|
-| Qdrant | `rag-qdrant` | REST `http://localhost:6333` (dashboard at `/dashboard`), gRPC `6334` |
+| Qdrant 1.18.3 | `rag-qdrant` | REST `http://localhost:6333` (dashboard at `/dashboard`), gRPC `6334` |
 | PostgreSQL 17 | `rag-postgres` | `localhost:5433`, database `ragdb`, user `raguser` |
 
-Data is kept in the Docker volumes `deployment_qdrant_data` and `deployment_postgres_data`. `docker compose ... down` keeps the data; `down -v` **deletes it**.
+The override file publishes these ports on `127.0.0.1` for development only. Data is kept in the Docker volumes `deployment_qdrant_data` and `deployment_postgres_data`. `down` keeps the data; `down -v` **deletes it**.
 
-Check that Ollama and Qdrant are reachable:
+The Compose file reads the PostgreSQL password from `deployment/secrets/postgres_password.txt` ([section 13](#13-docker-compose-deployment)). Create the secret files before the first `up`.
+
+Check that every dependency is reachable and consistent (models installed, embedding dimension equal to the Qdrant collection's):
 
 ```powershell
-python scripts/check_environment.py
+python scripts/deployment_preflight.py
 ```
 
 ---
 
 ## 6. Create the database tables
 
-Run these once, from the project root. They are safe to re-run: existing tables are left alone.
+Run once, from the project root. It is safe to re-run: existing tables are left alone.
 
 ```powershell
-python -m app.database.init_db          # documents, document_versions
-python -m app.database.init_auth        # tenants, users, sessions, revoked tokens, audit events
-python -m app.database.init_feedback    # user feedback
-python -m app.database.init_evaluation  # evaluation history
+python -m app.database.init_all
 ```
 
-> Scripts that import `app` must be run **as modules** (`python -m ...`) from the project root. `python scripts\x.py` fails with `No module named 'app'`.
+This creates every table, including `ingestion_jobs`. The older per-area scripts (`init_db`, `init_auth`, `init_feedback`, `init_evaluation`) still work, but none of them creates `ingestion_jobs`.
+
+> Scripts that import `app` must be run **as modules** (`python -m ...`) from the project root. `python scripts\x.py` fails with `No module named 'app'`. The preflight script is the exception: it imports nothing from `app`.
 
 ---
 
@@ -186,49 +195,34 @@ Each organization is a *tenant*. The first admin, and the tenant itself, are cre
 python -m scripts.create_admin
 ```
 
-You will be asked for:
+You will be asked for the organization name, a short unique slug (e.g. `acme`), the admin email and a password of at least 12 characters (typed hidden). The script prints the new **Tenant ID**.
 
-- **Organization name**, e.g. `Acme Corp`.
-- **Organization slug**, a short unique ID, e.g. `acme`.
-- **Admin email.**
-- **Admin password:** at least 12 characters, typed hidden.
-
-The script prints the new **Tenant ID**. Put it in `.env` as `EVALUATION_TENANT_ID` if you plan to run the evaluations.
-
-Every further user is best created from the web UI ([section 9](#9-using-the-web-ui)). There is also a command-line option for an existing organization:
-
-```powershell
-python -m scripts.create_user
-```
+Further users are best created from the web UI ([section 9](#9-using-the-web-ui)), or with `python -m scripts.create_user`.
 
 ---
 
-## 8. Run the API and the UI
+## 8. Run the API, worker and UI
 
-Use two terminals, both in the project root with the virtual environment active.
-
-**Terminal 1, the API:**
+Use three terminals, all in the project root with the virtual environment active.
 
 ```powershell
+# Terminal 1: the API
 uvicorn app.api.main:app --reload --port 8000
-```
 
-- Health check: <http://127.0.0.1:8000/health>
-- Interactive API docs: <http://127.0.0.1:8000/docs>
+# Terminal 2: the ingestion worker (indexes uploaded documents)
+python -m app.workers.ingestion_worker
+#   --once processes every runnable job, then exits
 
-**Terminal 2, the web UI:**
-
-```powershell
+# Terminal 3: the web UI
 streamlit run app/ui/streamlit_app.py
 ```
 
-The UI opens at <http://localhost:8501>.
+- Health: <http://127.0.0.1:8000/health/live> (process up), <http://127.0.0.1:8000/health/ready> (PostgreSQL, Qdrant and Ollama reachable). `/health` and `/ready` are the older names for the same checks.
+- Interactive API docs: <http://127.0.0.1:8000/docs>
+- UI: <http://localhost:8501>
+- Quality dashboard (feedback analytics): `streamlit run app/ui/quality_dashboard.py --server.port 8502`
 
-**Optional, the quality dashboard** (feedback analytics):
-
-```powershell
-streamlit run app/ui/quality_dashboard.py --server.port 8502
-```
+Without a running worker, uploads stay `queued`.
 
 ---
 
@@ -236,51 +230,39 @@ streamlit run app/ui/quality_dashboard.py --server.port 8502
 
 ### Sign in
 
-Open <http://localhost:8501> and sign in with the admin email and password from step 7. You are signed out automatically when your session ends: 7 days by default, or sooner if an admin disables you or you sign out elsewhere. The UI renews the 15-minute access token in the background.
-
-After 5 failed sign-in attempts in one minute, you must wait a minute before trying again.
+Open the UI and sign in with your email and password. You are signed out automatically when your session ends: 7 days by default, or sooner if an admin disables you or you sign out elsewhere. The UI renews the 15-minute access token in the background. After 5 failed sign-in attempts in one minute, you must wait a minute.
 
 ### Upload documents (editor or admin)
 
-1. In the sidebar, under **Document ingestion**, choose one or more files. Supported formats are `.pdf`, `.docx`, `.txt` and `.csv`, up to 20 MB each.
-2. Click **Upload and index documents**. Each file shows its progress and the number of chunks created.
-3. The file now appears under **Knowledge base**. Uploading a file with the same name again creates a new version; only the newest version is searched.
+1. In the sidebar, under **Document ingestion**, choose one or more files: `.pdf`, `.docx`, `.txt` or `.csv`, up to 20 MB each.
+2. Click **Upload and index documents**. The worker indexes them in the background.
+3. The file appears under **Knowledge base**. Uploading a file with the same name again creates a new version; only the newest version is searched.
 
 ### Ask questions (all roles)
 
-Type a question in the chat box at the bottom. The answer cites its sources. Open **Retrieved sources** to see:
-
-- which file and chunk each source came from;
-- its hybrid search score;
-- its cross-encoder (rerank) score.
-
-Use the **Final context chunks** slider in the sidebar to send between 1 and 10 chunks to the LLM. **Clear conversation** empties the chat.
+Type a question in the chat box. The answer cites its sources. Open **Retrieved sources** to see each source's file and chunk, its hybrid search score and its rerank score. The **Final context chunks** slider sends between 1 and 10 chunks to the LLM.
 
 ### Delete documents (editor or admin)
 
-Under **Knowledge base**, expand a document, click **Delete document**, then **Confirm deletion**. This removes the document from PostgreSQL and all of its chunks from Qdrant.
+Under **Knowledge base**, expand a document, click **Delete document**, then **Confirm deletion**. This removes it from PostgreSQL and all of its chunks from Qdrant.
 
 ### Manage users (admin only)
 
-Admins see a **View** switch in the sidebar. Choose **User management**.
+Admins see a **View** switch in the sidebar; choose **User management**.
 
-- **The table** lists everyone in your organization, with role, status and creation date. **What each role can do** lists the permissions of each role.
-- **Add user:** enter email, initial password (at least 12 characters, entered twice) and role, then click **Create user**. The user is created in *your* organization. Give them the password through a secure channel.
-- **Change role or access:**
-  - Pick a user, change their role, or untick **Active** to disable them, then **Save changes**.
-  - A role change applies on the user's next request.
-  - Disabling a user signs them out everywhere immediately.
-  - You cannot change your own role or disable yourself, so an organization can't lose its last admin by accident.
+- **Add user** creates a user in *your* organization.
+- **Change role or access:** a role change applies on the user's next request. Disabling a user signs them out everywhere immediately.
+- You cannot change your own role or disable yourself.
 
 ### Sign out
 
-Click **Sign out** in the sidebar. This revokes the session on the server, not just in the browser.
+**Sign out** in the sidebar revokes the session on the server, not just in the browser.
 
 ---
 
 ## 10. Using the API directly
 
-All endpoints except `/health` require an `Authorization: Bearer <access_token>` header. The examples use PowerShell's `Invoke-RestMethod`.
+All endpoints except the health checks require an `Authorization: Bearer <access_token>` header. Behind Nginx, prefix every path with `/api` (e.g. `http://localhost/api/query`).
 
 ### Sign in and keep the tokens
 
@@ -292,37 +274,30 @@ $login = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/auth/login `
 $headers = @{ Authorization = "Bearer $($login.access_token)" }
 ```
 
-The response contains the following fields:
-
-- `access_token`: valid for 15 minutes.
-- `refresh_token`: keep it secret, and never put it in a URL or a log.
-- `expires_in` and `refresh_expires_in`.
+The response has `access_token` (15 minutes), `refresh_token` (keep it secret, never in a URL or log), `expires_in` and `refresh_expires_in`.
 
 ### Endpoint reference
 
 | Method | Path | Who | What it does |
 |---|---|---|---|
-| GET | `/health` | anyone | Liveness check |
+| GET | `/health`, `/health/live` | anyone | Liveness: the process is up |
+| GET | `/ready`, `/health/ready` | anyone | Readiness: PostgreSQL, Qdrant and Ollama are reachable (503 otherwise) |
+| GET | `/metrics` | monitoring | Prometheus metrics: bearer `METRICS_BEARER_TOKEN`, or loopback only. Blocked at Nginx. |
 | POST | `/auth/login` | anyone | Email and password → access and refresh tokens (5/minute) |
-| POST | `/auth/refresh` | refresh token | Body `{"refresh_token": "..."}` → a new token pair. The old refresh token stops working. |
-| POST | `/auth/logout` | signed in | Revoke this session |
-| POST | `/auth/logout-all` | signed in | Revoke all of your sessions |
-| GET | `/auth/me` | signed in | Your ID, email, tenant and role |
-| GET | `/auth/sessions` | signed in | Your active sessions |
-| POST | `/query` | viewer+ | `{"question": "...", "top_k": 3}` → answer, sources and contexts |
-| POST | `/ingest` | editor+ | Multipart upload with field `file` |
-| GET | `/documents` | viewer+ | Your organization's documents |
-| GET | `/documents/{id}` | viewer+ | One document |
+| POST | `/auth/refresh` | refresh token | Body `{"refresh_token": "..."}` → a new token pair; the old one stops working |
+| POST | `/auth/logout`, `/auth/logout-all` | signed in | Revoke this session, or all of yours |
+| GET | `/auth/me`, `/auth/sessions` | signed in | Your identity; your active sessions |
+| POST | `/query` | viewer+ | `{"question": "...", "top_k": 3, "conversation_history": [...]}` → answer, sources, contexts, `abstained` |
+| POST | `/ingest` | editor+ | Multipart upload, field `file`; optional `Idempotency-Key` header. 202 + `job_id` |
+| GET | `/ingestion-jobs/{id}` | viewer+ | Job status: `queued`, `processing`, `retrying`, `completed`, `failed` |
+| GET | `/documents`, `/documents/{id}` | viewer+ | Your organization's documents |
 | DELETE | `/documents/{id}` | editor+ | Delete the document and its chunks |
-| GET | `/users` | admin | Users in your organization |
-| POST | `/users` | admin | `{"email", "password", "role"}` → create a user (409 if the email exists) |
-| PATCH | `/users/{id}` | admin | `{"role": "editor"}` and/or `{"is_active": false}` |
-| GET | `/users/roles` | admin | Roles and their permissions |
-| GET | `/audit/events` | admin | Your organization's audit log (`limit`, `event_type`, `outcome`) |
+| GET, POST, PATCH | `/users`, `/users/{id}`, `/users/roles` | admin | User management in your organization |
+| GET | `/audit/events` | admin | Your organization's audit log |
 | POST | `/feedback` | anyone* | Rate an answer from 1 to 5 |
 | GET | `/feedback/analytics` | anyone* | Feedback statistics |
 
-\* These two endpoints are not protected yet; see [Known limitations](#18-known-limitations).
+\* Not protected yet; see [Known limitations](#20-known-limitations).
 
 ### Examples
 
@@ -331,20 +306,10 @@ The response contains the following fields:
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/query -Headers $headers `
   -ContentType 'application/json' -Body '{"question": "What is our refund policy?", "top_k": 3}'
 
-# Upload a document (curl.exe ships with Windows 10+)
-curl.exe -X POST http://127.0.0.1:8000/ingest `
-  -H "Authorization: Bearer $($login.access_token)" -F "file=@data/raw/rag_sample.txt"
-
-# List documents
-Invoke-RestMethod -Uri http://127.0.0.1:8000/documents -Headers $headers
-
-# Create a user (admin)
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/users -Headers $headers `
-  -ContentType 'application/json' `
-  -Body '{"email": "analyst@acme.com", "password": "a-long-initial-password", "role": "viewer"}'
-
-# Recent failed sign-ins (admin)
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/audit/events?event_type=auth.login_failed&limit=20" -Headers $headers
+# Upload a document, then follow its job
+$job = curl.exe -s -X POST http://127.0.0.1:8000/ingest `
+  -H "Authorization: Bearer $($login.access_token)" -F "file=@data/raw/rag_sample.txt" | ConvertFrom-Json
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/ingestion-jobs/$($job.job_id)" -Headers $headers
 ```
 
 ### Common status codes
@@ -356,17 +321,13 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/audit/events?event_type=auth.login
 | 404 | Not found, **or it belongs to another organization**. The two cases are deliberately indistinguishable. |
 | 409 | Duplicate, such as an email that is already registered |
 | 413 | Upload larger than 20 MB |
-| 422 | Request validation failed, e.g. password too short or unknown role |
+| 422 | Request validation failed, or an `Idempotency-Key` reused for a different file |
 | 429 | Too many sign-in attempts |
-| 500 | Unexpected server error. The response never includes internal details; quote its `X-Request-ID` when reporting it. |
-| 503 | A dependency is temporarily unavailable (`DEPENDENCY_UNAVAILABLE`). The handler exists, but no endpoint raises this yet; see [Known limitations](#18-known-limitations). |
+| 500 | Unexpected server error. The response never includes internal details; quote its `X-Request-ID`. |
+| 503 | A dependency (Ollama, Qdrant) is unavailable (`DEPENDENCY_UNAVAILABLE`) |
 | 504 | The query exceeded `QUERY_DEADLINE_SECONDS` (`REQUEST_TIMEOUT`) |
 
-Most errors return `{"detail": "..."}`. The 503 and 504 responses, and unexpected 500 errors, use a structured body instead:
-
-```json
-{"error": {"code": "REQUEST_TIMEOUT", "message": "The request exceeded its time limit"}}
-```
+The 503, 504 and unexpected 500 responses use `{"error": {"code": "...", "message": "..."}}`; other errors return `{"detail": "..."}`.
 
 ---
 
@@ -386,47 +347,139 @@ Roles are defined in `app/security/permissions.py`. New users default to **viewe
 
 ## 12. Security model
 
-- **Tenant isolation.** Your tenant always comes from your access token, never from a request body or an uploaded file.
-  - Every document lookup, deletion and listing in PostgreSQL, and every Qdrant search and deletion, filters on it.
-  - Requests for another tenant's resources return 404 and are recorded as `security.tenant_access_denied`.
-- **Authentication.**
-  - Access tokens are short-lived (15 minutes) and signed with HS256.
-  - Each one is bound to a server-side session and carries a unique ID (`jti`), so logout revokes it immediately.
-  - Every request re-checks that the token is not revoked, the session is active, and both the user and the tenant are active.
-- **Refresh tokens.**
-  - They are rotated on every use, and only their SHA-256 hash is stored.
-  - Reusing an already-rotated refresh token is treated as theft: the whole session family is revoked (`auth.token_reuse_detected`).
-- **Passwords** are hashed with Argon2 (`pwdlib`) and must be at least 12 characters.
-- **Uploads** are checked for extension, size and real file signature: PDF must start with `%PDF-`, DOCX must be a ZIP, and TXT/CSV must be UTF-8 without NUL bytes.
-- **HTTP hardening:**
-  - Security headers: `nosniff`, `X-Frame-Options: DENY`, a referrer policy, and `Cache-Control: no-store`.
-  - CORS is restricted to `CORS_ALLOWED_ORIGINS` (`*` is refused).
-  - Sign-in is rate-limited.
-- **Audit log.** Sign-ins, sign-in failures, refreshes, logouts, uploads, deletions, queries, permission denials, cross-tenant attempts and user changes are written to the `audit_events` table.
-  - Passwords, tokens, secrets, question text and document contents are never recorded.
-- **Secrets** live only in `.env`, which is git-ignored.
+- **Tenant isolation.** Your tenant always comes from your access token, never from a request body or an uploaded file. Every document lookup, deletion and listing in PostgreSQL, every ingestion-job read, and every Qdrant search and deletion filters on it. Requests for another tenant's resources return 404 and are audited. A fallback path, such as retrieval with the reranker down, never skips the tenant or active-version filter.
+- **Authentication.** Access tokens are short-lived (15 minutes, HS256), bound to a server-side session, and carry a unique `jti`, so logout revokes them immediately. Every request re-checks revocation, session, user and tenant.
+- **Refresh tokens** rotate on every use, and only their SHA-256 hash is stored. Reusing a rotated token revokes the whole session family.
+- **Passwords** are hashed with Argon2 and must be at least 12 characters.
+- **Uploads** are checked for extension, size and real file signature.
+- **HTTP hardening:** security headers in the API and at Nginx, restricted CORS, and rate-limited sign-in. Behind Nginx the API trusts `X-Forwarded-For` (uvicorn `--proxy-headers`), so rate limits and audit records see the real client. The API port is never published.
+- **Audit log.** Sign-ins, failures, refreshes, logouts, uploads, deletions, queries, permission denials, cross-tenant attempts and user changes go to `audit_events`. Passwords, tokens, secrets, question text and document contents are never recorded.
+- **Traces and metrics** carry no credentials, question text, document content or raw tenant IDs. LangSmith hides run inputs and outputs by default and labels tenants with an opaque keyed reference. Prometheus labels are low-cardinality only.
+- **Secrets** live in `.env` (local, git-ignored) or in secret files (`deployment/secrets/`, git-ignored), never in images, the release manifest or source code.
 
 ---
 
-## 13. Evaluation and the quality gate
+## 13. Docker Compose deployment
 
-The golden dataset is `app/evaluation/golden_dataset.json`. The evaluation scripts search the tenant set in `EVALUATION_TENANT_ID`, so upload the source documents into that tenant first.
+`deployment/docker-compose.yml` runs the whole stack. The API and the worker share one image (`Dockerfile.api`) and run different commands.
+
+| Service | Responsibility | Networks |
+|---|---|---|
+| `nginx` | The only public entry point (port 80): `/` → Streamlit (with WebSocket upgrade), `/api/` → FastAPI | public, backend |
+| `frontend` | Streamlit UI (`Dockerfile.frontend`) | backend |
+| `api` | FastAPI | backend, data, egress, monitoring |
+| `worker` | Ingestion jobs | data, egress, monitoring |
+| `postgres` | Metadata and job state (PostgreSQL 17) | data |
+| `qdrant` | Vectors (1.18.3) | data |
+| `prometheus` | Scrapes the API and the workers, evaluates the alert rules | monitoring |
+| Ollama | LLM and embeddings, on the Windows host (`host.docker.internal`) | – |
+
+`backend`, `data` and `monitoring` are internal networks with no outside traffic. Only the API and the worker reach the data services. The worker joins `egress` instead of `backend`, because it needs Ollama on the host but must not be reachable from the frontend.
+
+### Secrets and configuration
+
+Non-secret configuration is per stage: `deployment/env/development.env`, `staging.env` and `production.env`, selected by `APP_ENV`. Secrets are files in `deployment/secrets/` (git-ignored), mounted at `/run/secrets/`:
 
 ```powershell
-# Retrieval quality (hit rate / ranking of the expected sources)
-python -m app.evaluation.evaluate_retrieval
-
-# Answer quality with RAGAS (faithfulness, answer relevancy, context precision and recall)
-python -m app.evaluation.evaluate_ragas
-#   → reports in data/processed/ragas_report.json and .csv
-
-# Check metrics against the release thresholds
-python -m scripts.run_quality_gate
+# from the project root
+Set-Content -NoNewline deployment/secrets/postgres_password.txt 'raguser'   # the password the data volume was created with
+python -c "import secrets; print(secrets.token_urlsafe(64), end='')" > deployment/secrets/jwt_secret_key.txt
+python -c "import secrets; print(secrets.token_urlsafe(48), end='')" > deployment/secrets/metrics_bearer_token.txt
 ```
 
-The quality gate reads `evaluation_results/metrics.json`. It exits with 0 if every metric meets its threshold, 1 if any fails, and 2 if the file is missing.
+In staging and production, use a secrets manager instead of local files.
 
-| Metric | Minimum |
+### Run it
+
+```powershell
+cd deployment
+docker compose config --quiet        # validate
+docker compose build
+docker compose up -d                 # development: the override file is applied automatically
+docker compose ps
+docker compose logs -f worker
+```
+
+- UI: <http://localhost/>
+- API through Nginx: <http://localhost/api/health/ready>
+- Prometheus (development only, loopback): <http://127.0.0.1:9090>
+
+The project name stays `deployment`, so the existing volumes `deployment_postgres_data` and `deployment_qdrant_data` are reused. New volumes: `uploaded-documents` (shared by the API and the worker at `/app/data/uploads`), `model-cache` (Hugging Face and fastembed models) and `prometheus-data`.
+
+**Development vs. production.** `docker-compose.override.yml` is for development only. It publishes PostgreSQL (5433), Qdrant (6333/6334) and Prometheus (9090) on `127.0.0.1`. Staging and production use the base file only, with an approved image tag:
+
+```powershell
+$env:APP_ENV = "production"; $env:APP_IMAGE_TAG = "<approved tag>"
+docker compose -f deployment/docker-compose.yml up -d
+```
+
+Production also needs HTTPS at Nginx with a valid certificate and an HTTP→HTTPS redirect. Nginx does not replace the API's JWT validation, RBAC, tenant isolation or upload validation.
+
+| Stage | Purpose |
+|---|---|
+| Development | Local Compose, synthetic documents, LangSmith development project |
+| Staging | Production-like configuration; integration and security tests, RAGAS evaluation, regression checks, backup and restore validation |
+| Production | Approved immutable images, secured credentials and networking, monitoring, rollback capability |
+
+A candidate is never promoted just because it starts. It must pass the quality, security and operational checks ([section 14](#14-evaluation-experiments-and-releases)).
+
+### Scaling
+
+```powershell
+docker compose up -d --scale api=2 --scale worker=3
+```
+
+Nginx re-resolves the `api` service every 10 seconds and balances requests across the replicas. Prometheus discovers every replica through DNS. More workers do not necessarily mean more throughput: Ollama on one GPU, PostgreSQL connections (pool of 10 + 20 per process), Qdrant writes and job leases are the limits. The frontend stays at one replica, because a Streamlit session lives in one process.
+
+### Deployment checks
+
+```powershell
+python scripts/deployment_preflight.py          # configuration and dependency reachability
+
+$env:RUN_INTEGRATION_TESTS = "1"; $env:API_BASE_URL = "http://localhost/api"
+python -m pytest tests/integration -v           # end-to-end: see section 15
+```
+
+Persistence check: ingest a document, confirm the job completes, count its PostgreSQL rows and Qdrant vectors, run `docker compose restart`, and count again. Never use `down -v` for this test.
+
+---
+
+## 14. Evaluation, experiments and releases
+
+### The evaluation tenant and dataset
+
+The evaluation searches a dedicated tenant with **synthetic data only**:
+
+- Documents: `data/evaluation/corpus/`, five documents about a fictional company.
+- Golden dataset: `data/evaluation/golden_dataset.jsonl`, version 2.0. It holds 24 answerable questions, each answered by one sentence of the corpus, and 6 unanswerable ones that test abstention.
+
+Set it up once. It needs `EVALUATION_ADMIN_EMAIL` and `EVALUATION_ADMIN_PASSWORD` in `.env`, plus a running API and PostgreSQL:
+
+```powershell
+python -m scripts.setup_evaluation_tenant          # creates tenant "rag-eval" + synthetic admin, prints the ID
+# put the printed ID in .env as EVALUATION_TENANT_ID, then:
+python -m scripts.setup_evaluation_tenant --ingest data/evaluation/corpus
+```
+
+The script uploads through `POST /ingest` and processes the jobs with the worker code.
+
+### Run an evaluation
+
+```powershell
+python -m scripts.run_evaluation [--save-baseline] [--limit N] [--dataset PATH]
+```
+
+It runs every question through the real pipeline and scores answers with RAGAS 0.4.4 (faithfulness, answer relevancy, context precision and recall; `llama3.1:8b` as judge). It then adds citation validity, abstention correctness, median and p95 latency, and the error rate. The report, written to `reports/evaluation/runs/<id>.json`, records a **reproducibility snapshot**:
+
+- git commit and number of uncommitted changes;
+- prompt SHA-256 and dataset SHA-256;
+- evaluation code hash and RAGAS version;
+- Ollama model digests, embedding dimension and reranker revision;
+- retrieval configuration.
+
+A run passes only when the dataset is valid, it has at least 20 samples, no sample failed, every metric is present, the quality gate passes, and nothing regressed against the baseline. A failed sample is never treated as missing data. `--save-baseline` saves a passing run as the first baseline (`reports/evaluation/baselines/rag_v1_0.json`).
+
+| Metric | Minimum (illustrative Phase 22 policy) |
 |---|---|
 | faithfulness | 0.85 |
 | answer_relevancy | 0.80 |
@@ -434,108 +487,160 @@ The quality gate reads `evaluation_results/metrics.json`. It exits with 0 if eve
 | context_recall | 0.80 |
 | citation_validity | 1.00 |
 | abstention_correctness | 1.00 |
+| p95 latency | ≤ 30 s (`RELEASE_P95_LATENCY_SLO_MS`) |
+| error rate | 0 (`RELEASE_MAX_ERROR_RATE`) |
 
-A GitHub Actions workflow template is in `tests/workflows/rag-quality.yml`. It runs the tests and the gate on pushes and pull requests; to use it, move it to `.github/workflows/`.
+### Compare experiments
 
----
-
-## 14. Running the tests
-
-```powershell
-python -m compileall app tests                                  # syntax check
-python -m pytest -v                                             # everything
-python -m pytest tests/security -v                              # security suite only
-python -m pytest -v --cov=app --cov-report=term-missing         # with coverage
-python -m pytest tests/test_deadline.py -v                      # request deadline
-```
-
-The async tests need `pytest-asyncio` (`python -m pip install pytest-asyncio`).
-
-`tests/security/test_query_deadline.py` checks that `/query` really answers 504 when the deadline runs out. It goes through the real authentication and audit code; only the slow pipeline is simulated.
-
-The **security suite** (`tests/security/`) needs the PostgreSQL container running and is skipped otherwise.
-
-- **Real data, not mocks.** It creates two real tenants with admin, editor and viewer users and a document in the database. Every request goes through real authentication, role and tenant checks.
-- **What it covers:**
-  - authentication;
-  - role checks;
-  - cross-tenant reads, deletes and listings;
-  - upload validation;
-  - user management: admin-only access, tenant scoping, duplicate emails, and disabling a user.
-- **Clean-up:** everything it creates is deleted when the run ends.
-
-There is also an end-to-end smoke test against a running API. It needs an admin and a viewer account, and asks for their passwords:
+Change one variable at a time, for example a prompt (`RAG_PROMPT_VERSION=rag_prompt_v2`, prompts live in `prompts/`) or a retrieval setting. Evaluate on the same dataset, then compare:
 
 ```powershell
-python -m scripts.audit_smoke_test
+python -m scripts.compare_experiments reports/evaluation/runs/<baseline>.json reports/evaluation/runs/<candidate>.json
+```
+
+The scorecard refuses runs on different datasets and lists which major variables changed, warning when more than one did. For each metric it shows the delta, the regression status under the tolerance (0.05 for the RAGAS metrics, 0 for citation validity and abstention), and a paired bootstrap 95% confidence interval. Differences measured on too few samples, or whose interval contains zero, are reported as inconclusive.
+
+### Validate and promote a release
+
+`config/rag_release.json` declares the release: names, embedding dimension, retrieval settings and dataset version. Values written as `RECORD_ACTUAL_...` are filled in from the running system; any other value is a pin that must match.
+
+```powershell
+python -m scripts.validate_release [--evaluate [--save-baseline]] [--skip-security-tests]
+```
+
+`scripts.run_rag_experiment` does the same. The release is approved only if every check passes:
+
+1. **Absolute quality:** the thresholds and SLOs above, recomputed from the report through the evaluation contract (`app/observability/evaluation_contract.py`).
+2. **Regression:** compared with the baseline. The very first release may instead create the baseline.
+3. **Integrity:** clean git tree; the prompt, dataset, code, model digests and configuration match between the manifest, the report and the running system; the embedding dimension equals the Qdrant collection's.
+4. **Evaluation:** the evaluation itself passed.
+5. **Security tests:** `tests/security` ran against real PostgreSQL with no failures and no skips.
+
+Every candidate is logged to MLflow, with parameters, metrics, the manifest and a content-free evaluation summary. The decision is recorded on the run (`release_status`, `promotion_reason`, `release_decision.json`) and in `reports/releases/<release_id>/<evaluation_id>.json`. An approved release also becomes `reports/releases/production.json`. Missing evidence always rejects.
+
+MLflow server, as used here:
+
+```powershell
+mlflow server --host 127.0.0.1 --port 5000 --backend-store-uri sqlite:///mlflow.db --default-artifact-root ./mlruns
 ```
 
 ---
 
-## 15. Observability
+## 15. Running the tests
 
-- **Request IDs:** every response carries an `X-Request-ID` header, and the same ID appears in the server's JSON logs. Quote it when reporting a problem.
-- **Timing:** each query logs `hybrid_retrieval`, `cross_encoder_reranking` and `llm_generation` durations (`duration_ms`).
-- **LangSmith:** set `LANGSMITH_TRACING=true` plus the key, project and the endpoint for your region to trace every chain run.
+```powershell
+python -m pytest -q                                       # unit + security tests
+python -m pytest tests/security -v                        # security suite only
+python -m pytest -v --cov=app --cov-report=term-missing   # with coverage
+```
+
+- **Security suite** (`tests/security/`): needs PostgreSQL and is skipped otherwise. It creates two real tenants with admin, editor and viewer users and a document, and sends every request through real authentication, role and tenant checks. Everything it creates is deleted afterwards.
+- **Integration suite** (`tests/integration/`): opt-in, against a running deployment. It covers health and readiness, authentication, upload → job → worker → `completed`, PostgreSQL and Qdrant contents, cross-tenant 404 and retrieval isolation, a grounded and cited answer, abstention and feedback. With `METRICS_URL` and `METRICS_BEARER_TOKEN` set, it also checks that the monitoring counters move. It creates and deletes its own tenants.
+
+  ```powershell
+  $env:RUN_INTEGRATION_TESTS = "1"; $env:API_BASE_URL = "http://localhost/api"
+  python -m pytest tests/integration -v
+  ```
+
+- LangSmith tracing is switched off for every test (`tests/conftest.py`).
+- `python -m scripts.audit_smoke_test` is an interactive smoke test of the audit log against a running API.
+- Load tests: see `load_tests/README.md`.
 
 ---
 
-## 16. Troubleshooting
+## 16. Observability and monitoring
+
+- **Request IDs:** every response carries an `X-Request-ID` header, and the same ID appears in the JSON logs.
+- **LangSmith:** with `LANGSMITH_TRACING=true`, each query is one trace, `enterprise_rag_query`. It has spans for rewriting, routing, retrieval, reranking, compression and generation, and metadata covering environment, app version, models, prompt version, retrieval settings, an opaque tenant reference, per-stage latency and token counts. Inputs and outputs are hidden unless `LANGSMITH_HIDE_CONTENT=false`; use that for synthetic data only.
+- **Prometheus metrics** (`/metrics`):
+  - HTTP requests and latency per route;
+  - per-stage durations (rewrite, routing, retrieval, rerank, compression, generation);
+  - fallbacks and errors;
+  - ingestion jobs, duration and queue depth;
+  - dependency status;
+  - LLM tokens (`rag_llm_tokens_total`).
+
+  Tokens are labelled `source="reported"` when Ollama reports them (it does) and `estimated` otherwise. Cost (`rag_llm_estimated_cost_usd_total`) is recorded only for hosted models with `LLM_PRICE_*` set. Local Ollama inference has no per-token price: its cost is hardware, electricity and operations.
+- **Alerts** (`deployment/prometheus/alerts.yml`) set the initial SLO targets: availability, HTTP 5xx under 1%, p95 latency under 5 s (non-query routes) and under 30 s for `/query`, ingestion success of at least 99%, queue backlog and dependency outages. Percentage alerts require a minimum request volume. These are proposed starting targets, not measured service levels. Alert routing (Alertmanager), owners and runbooks are still to be added.
+
+The quality loop: evaluation dataset → RAGAS → metrics → MLflow → baseline comparison → regression check → release gate → approved release → production feedback → reviewed cases added to the dataset.
+
+---
+
+## 17. CI/CD
+
+`.github/workflows/rag-quality.yml`:
+
+- **tests** runs on every pull request and push. It installs on Python 3.14 with the Linux requirement adjustments, starts a throwaway PostgreSQL service, runs `init_all`, validates the dataset, then runs the unit and security tests. A JWT secret is generated per run.
+- **release-gate** runs on pushes to `main` and manual runs only, on a self-hosted runner labelled `rag-eval` that has Ollama, Qdrant, PostgreSQL, MLflow and the evaluation tenant. It runs the preflight, the evaluation and `validate_release`, then uploads the reports. It never runs for pull requests: the repository is public, and fork code must not run on the self-hosted machine. Configure required reviewers on the `release` environment.
+
+Actions are pinned to commit SHAs.
+
+---
+
+## 18. Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| `password authentication failed for user "raguser"` | A native Windows PostgreSQL service is answering on port 5432. This project's container listens on **5433**; make sure `DATABASE_URL` uses `localhost:5433`. |
-| `No module named 'app'` | Run scripts as modules from the project root: `python -m scripts.create_admin`, not `python scripts\create_admin.py`. |
-| API fails at startup mentioning `JWT_SECRET_KEY` | Generate one ([section 4](#4-configuration)) and put it in `.env`. |
-| API fails at startup mentioning CORS | `CORS_ALLOWED_ORIGINS` contains `*`. List explicit origins instead. |
-| UI shows "RAG API unavailable" | Uvicorn isn't running on port 8000, or failed to start. Check its terminal. |
-| UI sends you back to sign-in | Your session expired, was revoked, or your account was disabled. Sign in again. |
-| "Too many sign-in attempts" | Rate limit of 5 attempts per minute per client. Wait a minute. |
-| Upload rejected with 400 | Wrong extension, an empty file, or content that doesn't match the extension (e.g. a renamed `.exe`). |
-| A query returns 504 `REQUEST_TIMEOUT` | The pipeline took longer than `QUERY_DEADLINE_SECONDS`. This is usually a slow LLM on CPU, or Ollama loading the model the first time. Retry, or raise `QUERY_DEADLINE_SECONDS` and `OLLAMA_TIMEOUT_SECONDS` together, keeping the deadline the larger of the two. |
-| Requests fail after about 5 seconds with a database error | PostgreSQL is unreachable, and `POSTGRES_CONNECT_TIMEOUT_SECONDS` expired. Check `docker ps` for `rag-postgres`. |
-| Answers say there is no relevant information | No documents are uploaded *in your tenant*, or Ollama isn't running. Check the Knowledge base list and `python scripts/check_environment.py`. |
+| `password authentication failed for user "raguser"` | A native Windows PostgreSQL service is answering on port 5432. Use `localhost:5433` in `DATABASE_URL`. |
+| `No module named 'app'` | Run scripts as modules from the project root: `python -m scripts.create_admin`. |
+| API fails at startup mentioning `JWT_SECRET_KEY` or CORS | Set the secret ([section 4](#4-configuration)); list explicit origins instead of `*`. |
+| Uploads stay `queued` | No ingestion worker is running ([section 8](#8-run-the-api-worker-and-ui)). |
+| UI shows "RAG API unavailable" | The API is not reachable at `API_URL`. Locally that should be `http://localhost:8000`; in Compose, `http://api:8000`. |
+| "Too many sign-in attempts" | 5 attempts per minute per client. Wait a minute. |
+| A query returns 504 `REQUEST_TIMEOUT` | The pipeline took longer than `QUERY_DEADLINE_SECONDS`, usually a slow LLM or Ollama loading the model. Raise the deadline and `OLLAMA_TIMEOUT_SECONDS` together. |
+| A query returns 503 | Ollama or Qdrant is down. Check `/health/ready`. |
+| Answers say "I cannot determine this…" | No relevant document in *your tenant*, or the model gave an uncited answer, which the citation check replaced. |
+| Containers cannot reach Ollama | Ollama must listen on the host; containers use `http://host.docker.internal:11434`. |
+| `docker compose up` fails on a secret | Create the files in `deployment/secrets/` ([section 13](#13-docker-compose-deployment)). |
+| Release rejected for "uncommitted changes" | Commit first, then evaluate and validate. The report must come from the committed code. |
 | `pip install` fails on `onnxruntime` | You are on Python 3.15. Recreate `.venv` with Python 3.14. |
 | LangSmith returns 403 | `LANGSMITH_ENDPOINT` doesn't match your account's region. |
-| Warning "Qdrant client version ... incompatible with server version" | Harmless for now. The client is pinned to keep `ragas` working; align the versions when upgrading. |
-| Need to start completely fresh | `docker compose -f deployment/docker-compose.yml down -v` (**deletes all data**), then repeat steps 5 to 7. |
+| Warning "Qdrant client version ... incompatible with server version" | Harmless for now; the client is pinned for `ragas`. |
 
 ---
 
-## 17. Project layout
+## 19. Project layout
 
 ```
 app/
   api/            FastAPI app (main.py), routers (auth, users, audit), exception handlers, schemas
-  core/           Settings (config.py), request deadline, app exceptions, retry helpers
-  database/       SQLAlchemy models, connection, ingestion service, table init scripts
-  retrieval/      Tenant- and version-filtered hybrid retrieval, dense retrieval, filters
-  security/       JWT, passwords, sessions/refresh tokens, RBAC, audit, upload validation, headers, rate limit
-  evaluation/     Golden dataset, RAGAS and retrieval evaluation, metrics, quality gate
-  observability/  Request-ID context, timing, JSON logging
+  core/           Settings (config.py), secrets from files, deadline, exceptions, dependency status
+  database/       SQLAlchemy models, connection, ingestion service, job repository, init_all
+  retrieval/      Hybrid retrieval with tenant/version filters, rewriting, routing, dispatcher,
+                  multi-query, compression, evidence guard, orchestrator
+  workers/        Ingestion worker: atomic claiming, leases, heartbeats, recovery
+  security/       JWT, passwords, sessions/refresh tokens, RBAC, audit, upload validation, rate limit
+  evaluation/     Dataset loader/validator, runner, RAGAS, regression detector, quality gate, orchestrator
+  observability/  Logging, metrics, LangSmith config, MLflow tracking, prompt hashing,
+                  evaluation contract, release gate, experiment comparison, LLM usage
+  release/        Release manifest, approval policy, release pipeline
   ui/             Streamlit apps: main assistant, quality dashboard
   ingestion.py    Loading, chunking, embedding and Qdrant upsert
   reranking.py    Cross-encoder reranking
-  generation.py   Prompting and answer generation
-scripts/          check_environment, create_admin, create_user, run_quality_gate, audit_smoke_test
-tests/            Unit tests; tests/security/ for end-to-end security tests
-deployment/       docker-compose.yml (Qdrant + PostgreSQL)
-data/raw/         Sample source documents
-data/processed/   Generated artifacts (reports); git-ignored
+  generation.py   RAG service: retrieval orchestration, prompting, generation, tracing
+config/           rag_release.json (declared release manifest)
+prompts/          Versioned prompt files (rag_prompt_v1.txt is in use)
+scripts/          Setup, evaluation, release, comparison, preflight and smoke-test scripts
+deployment/       docker-compose.yml, override, nginx/, prometheus/, env/<stage>.env, secrets/ (git-ignored)
+data/evaluation/  Golden dataset and its synthetic corpus
+tests/            Unit tests; security/ (real PostgreSQL); integration/ (opt-in, running deployment)
+load_tests/       Locust load tests
+reports/          Evaluation runs (git-ignored), baselines and release records
 ```
 
 ---
 
-## 18. Known limitations
+## 20. Known limitations
 
 - `/feedback` and `/feedback/analytics` do not require sign-in yet, and are not tenant-scoped.
-- Roles are fixed in code (admin, editor, viewer); custom roles are not supported.
-- New organizations (tenants) can only be created with `scripts.create_admin`, not from the UI.
-- Database schema changes are applied with `create_all`. There are no Alembic migrations, so new columns on existing tables need a manual `ALTER TABLE`.
-- Failed sign-ins for unknown emails have no tenant, so tenant admins cannot see them in `/audit/events`. They are still in the `audit_events` table.
+- Roles are fixed in code (admin, editor, viewer).
+- New organizations (tenants) can only be created from the command line.
+- No Alembic migrations: `create_all` only creates missing tables; new columns need a manual `ALTER TABLE`.
+- Failed sign-ins for unknown emails have no tenant, so tenant admins cannot see them in `/audit/events`.
 - Refresh tokens are sent in the request body. A browser front end other than Streamlit should move them to an HttpOnly cookie with CSRF protection.
-- Some resilience helpers are written but not wired in yet, and two of them would fail on import:
-  - `app/core/retry.py`, `app/retrieval/resilient_qdrant.py`, `app/database/resilient_repository.py` and `app/core/dependency_health.py` are not used by any endpoint, so 503 responses and automatic retries are not active.
-  - `resilient_repository.py` and `dependency_health.py` import `app.database.session`, which does not exist; the engine is in `app.database.connection`.
-- When `/query` times out, the worker thread is not killed: it finishes, or hits its per-service timeout, in the background.
-- `app/hybrid_retrieval.py` and `scripts/ingest_hybrid.py` are older code paths that do not apply the tenant filter. Do not use them; the API uses `app/retrieval/hybrid_retrieval.py` and `POST /ingest`.
+- When `/query` times out, its thread finishes, or hits its per-service timeout, in the background.
+- Behind Nginx, the Streamlit server calls the API itself. Sign-ins through the UI therefore share the frontend container's address for rate limiting.
+- The FastAPI docs page (`/docs`) does not work through the `/api/` prefix; use it directly on the API in development.
+- The evaluation judge is the same 8B model as the generator, so RAGAS scores are noisy. Small differences are not meaningful; the comparison script reports confidence intervals for this reason.
+- `app/hybrid_retrieval.py` and `scripts/ingest_hybrid.py` are older code paths without the tenant filter. Do not use them.

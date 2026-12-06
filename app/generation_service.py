@@ -46,11 +46,15 @@ def is_ollama_outage(exc: BaseException) -> bool:
     return False
 
 
-def generate_grounded_answer(llm, prompt):
-    """Invoke the LLM (or chain); raise DependencyUnavailable on outage."""
+def generate_grounded_answer(llm, prompt, config=None):
+    """Invoke the LLM (or chain); raise DependencyUnavailable on outage.
+
+    `config` (a LangChain RunnableConfig: run_name, tags, metadata) is
+    passed to the run for tracing.
+    """
 
     try:
-        answer = llm.invoke(prompt)
+        answer = llm.invoke(prompt) if config is None else llm.invoke(prompt, config=config)
     except Exception as exc:
         if is_ollama_outage(exc):
             dependency_registry.update("ollama", False, type(exc).__name__)

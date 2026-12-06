@@ -1,0 +1,30 @@
+{
+  "release_id": "rag-0.1.0",
+  "environment": "development",
+  "generator": {
+    "provider": "ollama",
+    "name": "llama3.1:8b",
+    "digest": "RECORD_ACTUAL_MODEL_DIGEST"
+  },
+  "embedding": {
+    "name": "nomic-embed-text",
+    "dimension": 768
+  },
+  "reranker": {
+    "name": "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  },
+  "retrieval": {
+    "method": "hybrid_rrf",
+    "candidate_k": 10,
+    "final_k": 3
+  },
+  "prompt": {
+    "name": "rag_prompt_v1",
+    "version": "1",
+    "sha256": "RECORD_ACTUAL_PROMPT_HASH"
+  },
+  "evaluation": {
+    "dataset_version": "2.0",
+    "status": "pending"
+  }
+}

@@ -131,3 +131,19 @@ DEPENDENCY_UP = Gauge(
     "1 if the dependency was available at its last check, else 0",
     ["dependency"],
 )
+
+# LLM usage and cost -----------------------------------------------------
+
+LLM_TOKENS = Counter(
+    "rag_llm_tokens_total",
+    "LLM tokens per generation",
+    # direction: input | output. source: reported (by the model server)
+    # | estimated (characters / 4, when the server reports nothing).
+    ["provider", "model", "direction", "source"],
+)
+
+LLM_ESTIMATED_COST = Counter(
+    "rag_llm_estimated_cost_usd_total",
+    "Estimated inference cost from configured per-token prices (hosted models only)",
+    ["provider", "model"],
+)
