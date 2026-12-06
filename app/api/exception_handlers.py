@@ -3,6 +3,10 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+from app.core.dependency_status import dependency_registry
 from app.core.exceptions import RAGException
 
 logger = logging.getLogger(__name__)
@@ -55,6 +59,33 @@ def register_exception_handlers(app: FastAPI):
                 }
             },
         )
+
+    async def database_unavailable_handler(
+        request: Request,
+        exc: Exception,
+    ):
+        # Reaches here from code that does not catch database errors
+        # itself, e.g. token validation in the auth dependency.
+        logger.error(
+            "Database unavailable",
+            extra={"path": request.url.path, "error_type": type(exc).__name__},
+        )
+        dependency_registry.update("postgres", False, type(exc).__name__)
+
+        # No driver message: it can contain host, port and user name.
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "code": "DEPENDENCY_UNAVAILABLE",
+                    "message": "The database is temporarily unavailable",
+                }
+            },
+        )
+
+    # Connection refused or lost, and connection-pool exhaustion.
+    app.add_exception_handler(OperationalError, database_unavailable_handler)
+    app.add_exception_handler(PoolTimeoutError, database_unavailable_handler)
 
     @app.exception_handler(Exception)
     async def unexpected_exception_handler(

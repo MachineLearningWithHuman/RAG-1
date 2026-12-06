@@ -1,0 +1,33 @@
+[
+  {
+    "id": "R001",
+    "question": "Find SKU-100045",
+    "expected_strategy": "sparse",
+    "relevant": [],
+    "note": "No document mentions this SKU: scored for routing only"
+  },
+  {
+    "id": "R002",
+    "question": "Explain LightGBM forecasting",
+    "expected_strategy": "dense",
+    "relevant": ["rag_sample.txt:0"]
+  },
+  {
+    "id": "R003",
+    "question": "What metrics evaluate the forecasting system?",
+    "expected_strategy": "hybrid",
+    "relevant": ["rag_sample.txt:409"]
+  },
+  {
+    "id": "R004",
+    "question": "Compare forecasting algorithms, metrics and inventory optimization",
+    "expected_strategy": "multi_query",
+    "relevant": ["rag_sample.txt:0", "rag_sample.txt:409"]
+  },
+  {
+    "id": "R005",
+    "question": "Find metrics in rag_sample.txt",
+    "expected_strategy": "metadata_filtered",
+    "relevant": ["rag_sample.txt:409"]
+  }
+]

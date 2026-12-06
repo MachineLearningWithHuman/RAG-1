@@ -160,7 +160,7 @@ import tempfile
 import asyncio
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File
@@ -180,7 +180,15 @@ from fastapi import Request
 from app.security.rate_limit import limiter
 
 from app.database.ingestion_service import DocumentIngestionService
-from app.database.job_repository import create_job, get_job
+from app.database.job_repository import (
+    create_job,
+    find_job_by_idempotency_key,
+    get_job,
+)
+import hashlib
+import re
+from fastapi import Header
+from sqlalchemy.exc import IntegrityError
 from app.core.storage import delete_document_files, delete_version_file
 from fastapi import status
 from fastapi.responses import JSONResponse
@@ -316,6 +324,11 @@ def get_rag_service() -> RAGGeneration:
 # API schemas
 # ---------------------------------------------------------
 
+class ConversationTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=4000)
+
+
 class QueryRequest(BaseModel):
     question: str = Field(
         ...,
@@ -323,6 +336,12 @@ class QueryRequest(BaseModel):
         max_length=2000,
     )
     top_k: int = Field(default=3, ge=1, le=10)
+    # Recent turns of this conversation, oldest first. Used only to
+    # rewrite a follow-up ("what about its accuracy?") into a standalone
+    # search query; the answer is still generated from `question`.
+    conversation_history: list[ConversationTurn] = Field(
+        default_factory=list, max_length=12
+    )
 
 
 class QueryResponse(BaseModel):
@@ -332,6 +351,13 @@ class QueryResponse(BaseModel):
     retrieval_method: str
     # True when the reranker failed and the hybrid ranking was used.
     fallback_used: bool = False
+    # True when retrieval searched with an LLM-rewritten query. The
+    # answer is always generated from the original question.
+    query_rewritten: bool = False
+    # Retrieval strategy used when query routing is enabled, else None.
+    routing_strategy: str | None = None
+    # True when the answer is the abstention ("I cannot determine ...").
+    abstained: bool = False
     candidates_retrieved: int
     final_context_count: int
 
@@ -391,6 +417,7 @@ app.add_middleware(
     allow_headers=[
         "Authorization",
         "Content-Type",
+        "Idempotency-Key",
     ],
 )
 
@@ -465,6 +492,7 @@ async def query_rag(
             k=request.top_k,
             # From the authenticated user, never the request body.
             tenant_id=current_user["tenant_id"],
+            history=[turn.model_dump() for turn in request.conversation_history],
         )
 
     try:
@@ -494,6 +522,9 @@ async def query_rag(
                 "retrieval_method", "unknown"
             ),
             fallback_used=result.get("fallback_used", False),
+            query_rewritten=result.get("query_rewritten", False),
+            routing_strategy=result.get("routing_strategy"),
+            abstained=result.get("abstained", False),
             candidates_retrieved=result.get(
                 "candidates_retrieved", 0
             ),
@@ -605,7 +636,37 @@ async def query_rag(
 #         await file.close()
 
 
-def register_pending_document(content: bytes, filename: str, tenant_id, owner_user_id) -> dict:
+# Opaque client-chosen key (e.g. a UUID); limited to safe characters.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,255}$")
+
+
+class IdempotencyConflict(Exception):
+    """The Idempotency-Key was already used for a different file."""
+
+
+def request_fingerprint(filename: str, content: bytes) -> str:
+    return hashlib.sha256(filename.encode("utf-8") + b"\0" + content).hexdigest()
+
+
+def _replay(job, fingerprint: str) -> dict:
+    if job.request_fingerprint != fingerprint:
+        raise IdempotencyConflict()
+    return {
+        "status": job.status,
+        "document_id": str(job.document_id),
+        "version": job.document_version,
+        "job_id": str(job.id),
+        "replayed": True,
+    }
+
+
+def register_pending_document(
+    content: bytes,
+    filename: str,
+    tenant_id,
+    owner_user_id,
+    idempotency_key: str | None = None,
+) -> dict:
     """Adapter onto the existing document lifecycle.
 
     Saves the file to durable storage, records a pending document
@@ -613,7 +674,24 @@ def register_pending_document(content: bytes, filename: str, tenant_id, owner_us
     version and its job exist together or not at all, and the file is
     on disk before the commit. Embeddings and Qdrant indexing are left
     to the worker.
+
+    With an idempotency key, a repeated request returns the job the
+    key first created ("replayed": True) and creates nothing. Two
+    concurrent requests with one key: the unique index lets only one
+    commit; the other rolls back (removing its file) and replays.
     """
+
+    fingerprint = (
+        request_fingerprint(filename, content) if idempotency_key else None
+    )
+
+    if idempotency_key:
+        with SessionLocal() as lookup:
+            existing = find_job_by_idempotency_key(
+                lookup, tenant_id, owner_user_id, idempotency_key
+            )
+            if existing is not None:
+                return _replay(existing, fingerprint)
 
     db = SessionLocal()
     registered = None
@@ -636,6 +714,8 @@ def register_pending_document(content: bytes, filename: str, tenant_id, owner_us
                 document_id=registered["document_id"],
                 document_version=registered["version"],
                 commit=False,
+                idempotency_key=idempotency_key,
+                request_fingerprint=fingerprint,
             )
 
         db.commit()
@@ -645,7 +725,23 @@ def register_pending_document(content: bytes, filename: str, tenant_id, owner_us
             "document_id": registered["document_id"],
             "version": registered["version"],
             "job_id": str(job.id) if job else None,
+            "replayed": False,
         }
+
+    except IntegrityError:
+        db.rollback()
+        if registered and registered["saved_path"]:
+            delete_version_file(registered["saved_path"])
+        if not idempotency_key:
+            raise
+        # Lost the race to a concurrent request with the same key.
+        with SessionLocal() as lookup:
+            existing = find_job_by_idempotency_key(
+                lookup, tenant_id, owner_user_id, idempotency_key
+            )
+        if existing is None:
+            raise
+        return _replay(existing, fingerprint)
 
     except Exception:
         db.rollback()
@@ -664,13 +760,25 @@ def register_pending_document(content: bytes, filename: str, tenant_id, owner_us
 async def submit_ingestion(
     request: Request,
     file: UploadFile = File(...),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     current_user=Depends(require_editor),
 ):
     """Validate, store and queue a document; the worker indexes it.
 
     202 with a job ID when queued; 200 when identical content is
-    already indexed (no job is created).
+    already indexed (no job is created). With an Idempotency-Key
+    header, retrying the same request returns the original job (202,
+    header Idempotent-Replayed: true); reusing the key for a different
+    file is a 422.
     """
+
+    if idempotency_key is not None and not IDEMPOTENCY_KEY_PATTERN.fullmatch(
+        idempotency_key
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key must be 1-255 characters: letters, digits, '.', '_', ':' or '-'.",
+        )
 
     # Strip any client-supplied directory parts from the filename.
     filename = Path(file.filename or "").name
@@ -723,6 +831,7 @@ async def submit_ingestion(
             filename,
             current_user["tenant_id"],
             current_user["id"],
+            idempotency_key,
         )
 
         await asyncio.to_thread(
@@ -733,8 +842,23 @@ async def submit_ingestion(
                 "status": "queued" if result["job_id"] else result["status"],
                 "version": result["version"],
                 "job_id": result["job_id"],
+                "idempotent_replay": result["replayed"],
             },
         )
+
+        if result["replayed"]:
+            return JSONResponse(
+                status_code=202,
+                headers={"Idempotent-Replayed": "true"},
+                content={
+                    "job_id": result["job_id"],
+                    "document_id": result["document_id"],
+                    "version": result["version"],
+                    # The job's current state, which may have moved on.
+                    "status": result["status"],
+                    "message": "Existing job returned for this Idempotency-Key",
+                },
+            )
 
         if result["job_id"] is None:
             return JSONResponse(
@@ -761,6 +885,13 @@ async def submit_ingestion(
 
     except HTTPException:
         raise
+
+    except IdempotencyConflict:
+        await asyncio.to_thread(audit_upload, "failure", "idempotency_key_reused")
+        raise HTTPException(
+            status_code=422,
+            detail="This Idempotency-Key was already used for a different file.",
+        )
 
     except ValueError:
         await asyncio.to_thread(audit_upload, "failure", "processing_rejected")

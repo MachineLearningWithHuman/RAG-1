@@ -1,0 +1,33 @@
+
+[
+  {
+    "question": "What is LightGBM?",
+    "ground_truth": "LightGBM is a gradient boosting framework designed for efficient tree-based learning.",
+    "reference_contexts": [
+      "LightGBM is a gradient boosting framework."
+    ],
+    "expected_answerable": true
+  },
+  {
+    "question": "How does LightGBM handle missing feature values?",
+    "ground_truth": "LightGBM learns an optimal direction for missing values during split finding.",
+    "reference_contexts": [
+      "LightGBM handles missing feature values by learning the optimal direction during split finding."
+    ],
+    "expected_answerable": true
+  },
+  {
+    "question": "What is the purpose of demand forecasting?",
+    "ground_truth": "Demand forecasting estimates future customer demand to support inventory and supply chain planning.",
+    "reference_contexts": [
+      "Demand forecasting estimates future demand and helps organizations plan inventory."
+    ],
+    "expected_answerable": true
+  },
+  {
+    "question": "Which algorithm achieved the highest accuracy in our experiment?",
+    "ground_truth": "The available reference material does not establish which algorithm achieved the highest accuracy.",
+    "reference_contexts": [],
+    "expected_answerable": false
+  }
+]

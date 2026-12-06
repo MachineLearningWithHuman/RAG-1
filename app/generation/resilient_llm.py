@@ -1,14 +1,22 @@
 from tenacity import retry, stop_after_attempt
 from tenacity import wait_random_exponential
-from tenacity import retry_if_exception_type
+from tenacity import retry_if_exception
 
 from langchain_ollama import ChatOllama
 
+from app.core.config import settings
+from app.generation_service import is_ollama_outage
+
 
 llm = ChatOllama(
-    model="llama3.1:8b",
+    model=settings.LLM_MODEL,
+    base_url=settings.OLLAMA_BASE_URL,
     temperature=0,
-    timeout=60,
+    # ChatOllama has no `timeout` field (it is silently ignored);
+    # the timeout must reach the underlying HTTP client.
+    client_kwargs={
+        "timeout": float(settings.OLLAMA_TIMEOUT_SECONDS),
+    },
 )
 
 
@@ -18,9 +26,10 @@ llm = ChatOllama(
         multiplier=1,
         max=8,
     ),
-    retry=retry_if_exception_type(
-        (ConnectionError, TimeoutError)
-    ),
+    # Ollama raises httpx errors (httpx.ConnectError, httpx.ReadTimeout),
+    # which are NOT subclasses of the built-in ConnectionError and
+    # TimeoutError; is_ollama_outage recognises both kinds.
+    retry=retry_if_exception(is_ollama_outage),
     reraise=True,
 )
 def generate_with_retry(prompt):

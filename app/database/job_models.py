@@ -14,7 +14,7 @@ document version stays active and searchable.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -34,6 +34,17 @@ class IngestionJob(Base):
     __table_args__ = (
         # Workers look for claimable jobs by status and time.
         Index("ix_ingestion_jobs_status_next_attempt", "status", "next_attempt_at"),
+        # One job per Idempotency-Key per user: a retried upload request
+        # gets the original job back instead of creating a duplicate.
+        # The unique index is also what makes concurrent retries safe.
+        Index(
+            "uq_ingestion_jobs_idempotency_key",
+            "tenant_id",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -129,5 +140,18 @@ class IngestionJob(Base):
     # When a "retrying" job becomes claimable again.
     next_attempt_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # Client-supplied Idempotency-Key header (opaque, validated) and a
+    # SHA-256 of the request it was first used with (filename + file
+    # content). Reusing a key with a different file is a conflict.
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    request_fingerprint: Mapped[str | None] = mapped_column(
+        String(64),
         nullable=True,
     )

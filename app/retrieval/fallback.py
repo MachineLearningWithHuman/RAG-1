@@ -14,7 +14,7 @@ Only reranker outages are caught:
 import logging
 
 from app.core.dependency_status import dependency_registry
-from app.observability.metrics import RERANK_FALLBACKS
+from app.observability.metrics import COMPRESSION_FALLBACKS, RERANK_FALLBACKS
 
 logger = logging.getLogger(__name__)
 
@@ -104,3 +104,40 @@ def retrieve_with_fallback(
     candidates = hybrid_retriever.retrieve(query, **retrieve_kwargs)
 
     return rerank_with_fallback(reranker, query, candidates, k)
+
+
+def compress_with_fallback(compressor, query, documents) -> tuple[list[dict], bool]:
+    """(documents, compressed): query-relevant sentences of each chunk,
+    or the chunks unchanged when compression is off, fails, or would
+    leave nothing to answer from.
+
+    Compression only trims context; every kept document is a copy of
+    the original chunk with its metadata (source, document_id,
+    document_version, chunk_index, _id), so citations still point at
+    the original chunk.
+    """
+
+    if compressor is None or not documents:
+        return documents, False
+
+    try:
+        compressed = compressor.compress(query, documents)
+
+    except _PROGRAMMING_ERRORS:
+        raise
+
+    except RERANKER_FAILURES as exc:
+        logger.warning(
+            "Context compression unavailable (%s); using full chunks",
+            type(exc).__name__,
+        )
+        COMPRESSION_FALLBACKS.labels(reason="error").inc()
+        return documents, False
+
+    if not compressed:
+        # Every sentence was too short or over budget: answering from
+        # nothing would be worse than answering from full chunks.
+        COMPRESSION_FALLBACKS.labels(reason="empty").inc()
+        return documents, False
+
+    return compressed, True

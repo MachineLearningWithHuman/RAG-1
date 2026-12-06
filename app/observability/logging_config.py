@@ -26,6 +26,10 @@ class JsonFormatter(logging.Formatter):
         if hasattr(record, "duration_ms"):
             payload["duration_ms"] = record.duration_ms
 
+        # Structured fields: logger.info("msg", extra={"fields": {...}})
+        if isinstance(getattr(record, "fields", None), dict):
+            payload.update(record.fields)
+
         if record.exc_info:
             payload["exception"] = self.formatException(
                 record.exc_info

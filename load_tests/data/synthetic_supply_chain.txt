@@ -1,0 +1,22 @@
+Synthetic knowledge base for load testing. All content is fictional.
+
+Demand forecasting
+The planning team forecasts weekly demand with a gradient boosting model
+(LightGBM) trained on two years of sales history, promotions, holidays and
+regional weather. Forecasts are produced for 12,000 SKUs across 85 locations
+and refreshed every Monday at 02:00 UTC.
+
+Forecast evaluation
+Forecast quality is measured with weighted MAPE and forecast bias. A model
+is promoted to production only if weighted MAPE improves by at least two
+percentage points on a twelve-week holdout period.
+
+Inventory optimization
+Safety stock is set per SKU and location from forecast error and supplier
+lead-time variability, targeting a 97 percent cycle service level. The goal
+of inventory optimization is to minimize holding cost while meeting the
+service-level target.
+
+Replenishment
+Purchase orders are generated daily. Suppliers with lead times longer than
+21 days are reviewed monthly by the procurement team.

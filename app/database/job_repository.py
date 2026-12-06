@@ -13,6 +13,8 @@ def create_job(
     document_version: int,
     *,
     commit: bool = True,
+    idempotency_key: str | None = None,
+    request_fingerprint: str | None = None,
 ):
     """Queue a job for one document version.
 
@@ -27,6 +29,8 @@ def create_job(
         document_id=uuid.UUID(str(document_id)),
         document_version=document_version,
         status="queued",
+        idempotency_key=idempotency_key,
+        request_fingerprint=request_fingerprint,
     )
 
     db.add(job)
@@ -57,6 +61,23 @@ def get_job(db, job_id, tenant_id):
         .filter(
             IngestionJob.id == job_uuid,
             IngestionJob.tenant_id == tenant_uuid,
+        )
+        .first()
+    )
+
+
+def find_job_by_idempotency_key(db, tenant_id, user_id, idempotency_key):
+    """The job this user already created with this key, or None.
+
+    Scoped to tenant AND user: a key never reaches another user's job.
+    """
+
+    return (
+        db.query(IngestionJob)
+        .filter(
+            IngestionJob.tenant_id == uuid.UUID(str(tenant_id)),
+            IngestionJob.user_id == uuid.UUID(str(user_id)),
+            IngestionJob.idempotency_key == idempotency_key,
         )
         .first()
     )

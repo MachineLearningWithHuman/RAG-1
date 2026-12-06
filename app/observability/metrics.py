@@ -34,6 +34,31 @@ HTTP_REQUEST_DURATION = Histogram(
 
 # RAG pipeline -----------------------------------------------------------
 
+QUERY_REWRITE_DURATION = Histogram(
+    "rag_query_rewrite_duration_seconds",
+    "LLM query rewriting latency",
+    buckets=_SLOW_BUCKETS,
+)
+
+QUERY_REWRITE_FALLBACKS = Counter(
+    "rag_query_rewrite_fallbacks_total",
+    "Queries searched with the original question because rewriting failed",
+    ["reason"],  # error | empty | invalid
+)
+
+QUERY_ROUTES = Counter(
+    "rag_query_routes_total",
+    "Retrieval strategy chosen per query, and how it was chosen",
+    ["strategy", "method"],  # method: rule | llm | fallback
+)
+
+ROUTING_DURATION = Histogram(
+    "rag_routing_duration_seconds",
+    "Time to choose a retrieval strategy",
+    ["method"],
+    buckets=_SLOW_BUCKETS,
+)
+
 RETRIEVAL_DURATION = Histogram(
     "rag_retrieval_duration_seconds",
     "Hybrid retrieval latency",
@@ -50,10 +75,28 @@ GENERATION_DURATION = Histogram(
     buckets=_SLOW_BUCKETS,
 )
 
+COMPRESSION_DURATION = Histogram(
+    "rag_compression_duration_seconds",
+    "Contextual compression (sentence scoring) latency",
+)
+
+COMPRESSION_FALLBACKS = Counter(
+    "rag_compression_fallbacks_total",
+    "Queries answered from full chunks because compression failed",
+    ["reason"],  # error | empty
+)
+
+EVIDENCE_GUARD_ACTIONS = Counter(
+    "rag_evidence_guard_actions_total",
+    "Answers replaced by an abstention, and chunks dropped before generation",
+    # abstained_uncited | abstained_invalid_citation | dropped_foreign_chunk
+    ["action"],
+)
+
 RAG_ERRORS = Counter(
     "rag_pipeline_errors_total",
     "RAG pipeline failures",
-    ["stage"],  # retrieval | rerank | generation
+    ["stage"],  # rewrite | retrieval | rerank | generation
 )
 
 RERANK_FALLBACKS = Counter(

@@ -216,13 +216,14 @@
 
 
 
-from app.observability.metrics import (
-    GENERATION_DURATION,
-    RERANK_DURATION,
-    RETRIEVAL_DURATION,
-)
+import time
+from dataclasses import replace
+
+from app.observability.metrics import GENERATION_DURATION
+from app.retrieval.query_rewriter import QueryRewriter
+from app.retrieval.query_router import QueryRouter
+from app.retrieval.retrieval_dispatcher import RetrievalDispatcher
 from app.observability.timing import measure_time
-import os
 from dotenv import load_dotenv
 
 from langchain_ollama import ChatOllama
@@ -232,7 +233,13 @@ from langchain_core.output_parsers import StrOutputParser
 from app.core.config import settings
 from app.generation_service import generate_grounded_answer
 from app.reranking import RAGReranker
-from app.retrieval.fallback import rerank_with_fallback
+from app.retrieval.contextual_compression import ContextualCompressor
+from app.retrieval.evidence_guard import (
+    ABSTENTION,
+    enforce_grounding,
+)
+from app.retrieval.orchestration_config import RetrievalConfig
+from app.retrieval.orchestrator import AdvancedRetrievalOrchestrator
 
 load_dotenv()
 
@@ -284,18 +291,53 @@ Provide an evidence-grounded answer with citations.
 
 
 class RAGGeneration:
+    """Grounded answering on top of AdvancedRetrievalOrchestrator.
+
+    Retrieval (rewriting, routing, retrieval, reranking, compression)
+    is orchestrated in app/retrieval/orchestrator.py. This class owns
+    the components, sends the ORIGINAL question with the retrieved
+    evidence to the LLM, and enforces citations and abstention.
+    """
+
+    # A component left as None disables its stage.
+    query_rewriter: QueryRewriter | None = None
+    query_router: QueryRouter | None = None
+    dispatcher: RetrievalDispatcher | None = None
+    compressor: ContextualCompressor | None = None
+    # None: RetrievalConfig.from_settings() at query time.
+    config: RetrievalConfig | None = None
 
     def __init__(self):
 
         print("Initializing hybrid retrieval and reranking...")
 
+        self.config = RetrievalConfig.from_settings()
+
+        if self.config.enable_query_rewriting:
+            self.query_rewriter = QueryRewriter()
+
         # HybridRetriever + CrossEncoder are initialized inside
         # RAGReranker.
         self.reranker = RAGReranker()
 
+        if self.config.enable_compression:
+            # Created once with the service and shares the reranker's
+            # already-loaded cross-encoder (the same model).
+            self.compressor = ContextualCompressor(
+                max_sentences_per_doc=settings.COMPRESSION_MAX_SENTENCES_PER_DOC,
+                max_total_chars=self.config.max_context_chars,
+                model=self.reranker.model,
+            )
+
+        if self.config.enable_routing:
+            self.query_router = QueryRouter()
+            self.dispatcher = RetrievalDispatcher.from_hybrid(
+                self.reranker.retriever, self.config
+            )
+
         self.llm = ChatOllama(
-            model=os.getenv("LLM_MODEL"),
-            base_url=os.getenv("OLLAMA_BASE_URL"),
+            model=settings.LLM_MODEL,
+            base_url=settings.OLLAMA_BASE_URL,
             temperature=0,
             # ChatOllama has no `timeout` field (it is silently ignored);
             # the timeout must reach the underlying HTTP client.
@@ -307,6 +349,20 @@ class RAGGeneration:
         self.chain = PROMPT | self.llm | StrOutputParser()
 
         print("RAG generation service initialized.")
+
+    def orchestrator(self, config: RetrievalConfig | None = None) -> AdvancedRetrievalOrchestrator:
+        """The retrieval pipeline over this service's components
+        (cheap: no model is loaded here)."""
+
+        return AdvancedRetrievalOrchestrator(
+            config or self.config or RetrievalConfig.from_settings(),
+            hybrid_retriever=self.reranker.retriever,
+            query_rewriter=self.query_rewriter,
+            query_router=self.query_router,
+            retrieval_dispatcher=self.dispatcher,
+            reranker=self.reranker,
+            compressor=self.compressor,
+        )
 
     @staticmethod
     def _get_metadata_value(metadata, *keys, default=None):
@@ -324,9 +380,14 @@ class RAGGeneration:
         candidate_k: int = 10,
         *,
         tenant_id: str,
+        history=None,
+        config: RetrievalConfig | None = None,
     ):
         # tenant_id is required and must come from the
         # authenticated user; retrieval only sees that tenant.
+        # history: recent conversation turns, used only to rewrite the
+        # question into a standalone search query.
+        # config: per-call override (evaluation experiments).
 
         if not question or not question.strip():
             raise ValueError("Question cannot be empty.")
@@ -334,42 +395,35 @@ class RAGGeneration:
         if k < 1 or candidate_k < 1:
             raise ValueError("k and candidate_k must be positive.")
 
-        # Request ID comes from the request context (set by the API
-        # middleware), so it is not passed to measure_time here.
+        base = config or self.config or RetrievalConfig.from_settings()
+        config = replace(base, rerank_k=k, retrieval_k=max(candidate_k, k))
 
-        # Stage 1a: Hybrid candidate retrieval
-        with measure_time("hybrid_retrieval", RETRIEVAL_DURATION, "retrieval"):
-            candidates = self.reranker.retriever.retrieve(
-                question,
-                k=max(candidate_k, k),
-                tenant_id=tenant_id,
-            )
+        # Stages 0-1: rewrite, route, retrieve, rerank, compress.
+        retrieval = self.orchestrator(config).retrieve(
+            question, tenant_id, history=history
+        )
+        meta = retrieval.retrieval_metadata
 
-        # Stage 1b: Cross-encoder reranking; if the reranker is down,
-        # the hybrid ranking is used instead (fallback_used=True).
-        with measure_time("cross_encoder_reranking", RERANK_DURATION, "rerank"):
-            ranking = rerank_with_fallback(
-                self.reranker,
-                question,
-                candidates,
-                k=k,
-            )
+        result = {
+            "question": question,
+            "search_query": retrieval.rewritten_query or question,
+            "query_rewritten": meta["query_rewritten"],
+            "routing_strategy": retrieval.strategy if meta["routed"] else None,
+            "retrieval_method": meta["retrieval_method"],
+            "fallback_used": meta["rerank_fallback_used"],
+            "candidates_retrieved": retrieval.candidates_retrieved,
+            "retrieval_metadata": meta,
+        }
 
-        results = ranking["documents"]
-
-        if not results:
+        if not retrieval.documents:
+            # No evidence: abstain without calling the LLM.
             return {
-                "question": question,
-                "answer": (
-                    "I cannot determine this from "
-                    "the available documents."
-                ),
+                **result,
+                "answer": ABSTENTION,
+                "abstained": True,
                 "sources": [],
                 "retrieved_contexts": [],
-                "retrieval_method": ranking["retrieval_method"],
-                "fallback_used": ranking["fallback_used"],
-                "candidates_retrieved": 0,
-                "final_context_count": 0
+                "final_context_count": 0,
             }
 
         # Stage 2: Construct evidence context and source metadata
@@ -377,11 +431,9 @@ class RAGGeneration:
         sources = []
         retrieved_contexts = []
 
-        for final_rank, result in enumerate(results, start=1):
+        for final_rank, document in enumerate(retrieval.documents, start=1):
 
-            metadata = result.get("metadata", {})
-            content = result.get("content", "")
-
+            metadata = document.metadata
             source_id = f"S{final_rank}"
 
             source_name = self._get_metadata_value(
@@ -398,9 +450,6 @@ class RAGGeneration:
                 default=None
             )
 
-            hybrid_score = result.get("score")
-            rerank_score = result.get("rerank_score")
-
             context_parts.append(
                 f"""
 [{source_id}]
@@ -408,56 +457,57 @@ Source: {source_name}
 Character index: {start_index}
 
 Content:
-{content}
+{document.content}
 """
             )
 
-            retrieved_contexts.append(content)
+            retrieved_contexts.append(document.content)
 
             sources.append({
                 "source_id": source_id,
                 "source": source_name,
                 "start_index": start_index,
-                #"similarity_score": hybrid_score,
-                "hybrid_score": hybrid_score,
-                "rerank_score": rerank_score,
-                "original_retrieval_rank": result.get("rank"),
+                # Separate scores: Qdrant (hybrid), multi-query RRF and
+                # cross-encoder logit are on different scales.
+                "hybrid_score": document.retrieval_score,
+                "fusion_score": document.fusion_score,
+                "rerank_score": document.rerank_score,
+                "original_retrieval_rank": document.retrieval_rank,
+                # Identity of the ORIGINAL chunk, even when its content
+                # was compressed to a few sentences.
+                "document_id": metadata.get("document_id"),
+                "document_version": metadata.get("document_version"),
+                "chunk_index": metadata.get("chunk_index"),
+                "chunk_id": document.id or None,
+                "compressed": document.compression is not None,
             })
 
         context = "\n\n".join(context_parts)
 
-        # Stage 3: Grounded generation. An Ollama outage raises
-        # DependencyUnavailable (503); other errors propagate as-is.
+        # Stage 3: Grounded generation from the ORIGINAL question. An
+        # Ollama outage raises DependencyUnavailable (503); other
+        # errors propagate as-is.
+        started = time.perf_counter()
         with measure_time("llm_generation", GENERATION_DURATION, "generation"):
             answer = generate_grounded_answer(self.chain, {
                 "context": context,
                 "question": question
             })
+        meta["generation_ms"] = round((time.perf_counter() - started) * 1000, 1)
 
-        # return {
-        #     "question": question,
-        #     "answer": answer,
-        #     "sources": sources,
-        #     "retrieved_contexts": retrieved_contexts,
-        #     "retrieval_method": "hybrid_rrf + cross_encoder",
-        #     "candidates_retrieved": min(
-        #         candidate_k,
-        #         len(results)
-        #     ),
-        #     "final_context_count": len(results)
-        # }
-        
+        # Stage 4: An answer that cites none of the supplied sources, or
+        # cites one that does not exist, is not grounded: abstain.
+        abstained = False
+        if settings.REQUIRE_CITATIONS:
+            answer, abstained = enforce_grounding(answer, len(sources))
+
         return {
-            "question": question,
+            **result,
             "answer": answer,
+            "abstained": abstained,
             "sources": sources,
             "retrieved_contexts": retrieved_contexts,
-            "retrieval_method": ranking["retrieval_method"],
-            "fallback_used": ranking["fallback_used"],
-            # Fallback results carry no candidate_count, so count the
-            # candidates directly.
-            "candidates_retrieved": len(candidates),
-            "final_context_count": len(results)
+            "final_context_count": len(sources),
         }
 
 

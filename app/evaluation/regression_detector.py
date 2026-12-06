@@ -65,3 +65,89 @@ def compare_evaluation_runs(
         comparisons=comparisons,
         regressions=regressions,
     )
+
+
+
+
+class RegressionDetector:
+
+    def __init__(self, policy):
+        self.policy = policy
+
+    def compare(
+        self,
+        baseline,
+        candidate,
+        sample_count,
+    ):
+
+        results = {}
+
+        if sample_count < self.policy.minimum_sample_count:
+            return {
+                "status": "insufficient_data",
+                "sample_count": sample_count,
+                "minimum_required": (
+                    self.policy.minimum_sample_count
+                ),
+                "metrics": {},
+            }
+
+        for metric, direction in (
+            self.policy.metric_directions.items()
+        ):
+
+            if (
+                metric not in baseline
+                or metric not in candidate
+                or baseline[metric] is None
+                or candidate[metric] is None
+            ):
+                results[metric] = {
+                    "status": "missing_metric"
+                }
+                continue
+
+            base = float(baseline[metric])
+            current = float(candidate[metric])
+
+            delta = current - base
+
+            if direction == "higher":
+                regression = (
+                    delta < -self.policy.allowed_drops[metric]
+                )
+            else:
+                regression = (
+                    delta > self.policy.allowed_drops[metric]
+                )
+
+            results[metric] = {
+                "baseline": base,
+                "candidate": current,
+                "delta": round(delta, 4),
+                "status": (
+                    "regression" if regression else "passed"
+                ),
+            }
+
+        has_regression = any(
+            result.get("status") == "regression"
+            for result in results.values()
+        )
+
+        has_missing = any(
+            result.get("status") == "missing_metric"
+            for result in results.values()
+        )
+
+        if has_regression or has_missing:
+            status = "failed"
+        else:
+            status = "passed"
+
+        return {
+            "status": status,
+            "sample_count": sample_count,
+            "metrics": results,
+        }

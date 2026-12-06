@@ -33,6 +33,51 @@ def _optional_positive_int(name: str) -> int | None:
 
 @dataclass(frozen=True)
 class Settings:
+    # Ollama server and the chat model used for generation and query
+    # rewriting (same env variables the older modules read directly).
+    OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    LLM_MODEL: str = os.getenv("LLM_MODEL", "llama3.1:8b")
+
+    # Query rewriting before retrieval: one extra LLM call per /query.
+    # The rewritten query drives retrieval and reranking only; the
+    # answer is generated from the original question.
+    QUERY_REWRITE_ENABLED: bool = os.getenv(
+        "QUERY_REWRITE_ENABLED", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    QUERY_REWRITE_TIMEOUT_SECONDS: int = _positive_int(
+        "QUERY_REWRITE_TIMEOUT_SECONDS", 30
+    )
+
+    # Query routing: pick dense, sparse, hybrid, multi-query or
+    # metadata-filtered retrieval per question. Rules decide clear
+    # cases; ambiguous ones cost one extra LLM call. Off by default:
+    # evaluate it first (python -m app.evaluation.evaluate_routing).
+    QUERY_ROUTING_ENABLED: bool = os.getenv(
+        "QUERY_ROUTING_ENABLED", "false"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    QUERY_ROUTING_TIMEOUT_SECONDS: int = _positive_int(
+        "QUERY_ROUTING_TIMEOUT_SECONDS", 30
+    )
+
+    # Contextual compression after reranking: keep only the sentences of
+    # each chunk most relevant to the query, within a character budget.
+    # Uses the reranker's cross-encoder (no extra model in memory).
+    CONTEXT_COMPRESSION_ENABLED: bool = os.getenv(
+        "CONTEXT_COMPRESSION_ENABLED", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    COMPRESSION_MAX_SENTENCES_PER_DOC: int = _positive_int(
+        "COMPRESSION_MAX_SENTENCES_PER_DOC", 4
+    )
+    COMPRESSION_MAX_TOTAL_CHARS: int = _positive_int(
+        "COMPRESSION_MAX_TOTAL_CHARS", 6000
+    )
+
+    # Replace an answer that cites no supplied source ([S1], [S2], ...)
+    # or cites one that does not exist with the abstention message.
+    REQUIRE_CITATIONS: bool = os.getenv(
+        "REQUIRE_CITATIONS", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
+
     QDRANT_URL: str = os.getenv("QDRANT_URL", "http://localhost:6333")
     # Seconds before a Qdrant request fails instead of hanging the API.
     QDRANT_TIMEOUT_SECONDS: int = _positive_int("QDRANT_TIMEOUT_SECONDS", 10)

@@ -366,8 +366,15 @@ def create_chunk_ids(
     return ids
 
 
-def get_hybrid_vector_store():
-    """Connect to the existing hybrid collection."""
+def get_hybrid_vector_store(
+    retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
+):
+    """Connect to the existing hybrid collection.
+
+    The collection stores a dense and a sparse (BM25) vector per chunk;
+    retrieval_mode picks DENSE, SPARSE or HYBRID (both, fused) search.
+    Every mode shares the one Qdrant client above.
+    """
 
     if not client.collection_exists(COLLECTION_NAME):
         raise RuntimeError(
@@ -380,7 +387,7 @@ def get_hybrid_vector_store():
         collection_name=COLLECTION_NAME,
         embedding=embeddings,
         sparse_embedding=sparse_embeddings,
-        retrieval_mode=RetrievalMode.HYBRID,
+        retrieval_mode=retrieval_mode,
     )
 
 
