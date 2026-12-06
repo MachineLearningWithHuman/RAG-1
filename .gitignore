@@ -12,3 +12,8 @@ __pycache__/
 # Generated data
 data/processed/
 data/uploads/
+
+# Test coverage data (contains absolute local paths)
+.coverage
+.coverage.*
+htmlcov/
