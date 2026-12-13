@@ -48,7 +48,7 @@ In local development you run uvicorn and Streamlit directly, with no Nginx. The 
 
 1. The file is validated: extension, size limit of 20 MB, and the file's actual content signature.
 2. The file is stored, and a document record, a new version and an ingestion job are created in PostgreSQL, owned by the uploader's tenant. The API answers **202** with a `job_id`. Identical content that is already indexed returns 200 with no job. An `Idempotency-Key` header makes retries safe.
-3. An **ingestion worker** claims the job atomically, with a lease and heartbeats. It splits the text into 500-character chunks with 100 characters of overlap, embeds each chunk dense (`nomic-embed-text`) and sparse (BM25), and upserts it into the Qdrant collection `enterprise_knowledge_hybrid`. Each chunk is tagged with `tenant_id`, `document_id` and `document_version`.
+3. An **ingestion worker** claims the job atomically, with a lease and heartbeats. It first **redacts personal information** (phone numbers, emails, ID and card numbers, profile URLs, and labelled addresses, dates of birth and salaries; see [section 12](#12-security-model)), so it never reaches Qdrant. It then splits the text into 500-character chunks with 100 characters of overlap, embeds each chunk dense (`nomic-embed-text`) and sparse (BM25), and upserts it into the Qdrant collection `enterprise_knowledge_hybrid`. Each chunk is tagged with `tenant_id`, `document_id` and `document_version`.
 4. If the worker crashes, its lease expires and another worker picks the job up again, up to 3 attempts. A failed version's points are deleted.
 
 Re-uploading a file with the same name creates a new version. Only the active version is searched.
@@ -60,7 +60,9 @@ Re-uploading a file with the same name creates a new version. Only the active ve
 3. **Hybrid search** combines dense and BM25 retrieval with RRF. It always filters to *your tenant* and to *active document versions*, and returns 10 candidates.
 4. **Reranking** uses a cross-encoder (`ms-marco-MiniLM-L-6-v2`) to keep the best `top_k` chunks (default 3).
 5. **Contextual compression** (on by default) keeps only the sentences most relevant to the question, within a character budget.
-6. **Generation:** `llama3.1:8b` writes the answer from those chunks only, citing `[S1]`, `[S2]` and so on. An answer that cites no supplied source, or a source that doesn't exist, is replaced by the abstention message *"I cannot determine this from the available documents."*
+6. **PII redaction of the context:** personal information in the chunks is replaced by tags such as `[REDACTED_PHONE]` before the LLM sees them. This also covers documents indexed before ingestion-time redaction existed.
+7. **Generation:** `llama3.1:8b` writes the answer from those chunks only, citing `[S1]`, `[S2]` and so on. An answer that cites no supplied source, or a source that doesn't exist, is replaced by the abstention message *"I cannot determine this from the available documents."* A question asking for personal information is answered *"I cannot share personal information."*
+8. **PII redaction of the answer:** anything personal the model still produced is redacted before the answer is returned, and the response says so (`pii_redacted: true`).
 
 **Timeouts.** No single slow dependency can hang a request:
 
@@ -132,6 +134,9 @@ The most important settings:
 | `API_URL` | `http://localhost:8000` | Where the Streamlit UI finds the API. Docker Compose sets `http://api:8000`. |
 | `OLLAMA_TIMEOUT_SECONDS`, `QDRANT_TIMEOUT_SECONDS`, `POSTGRES_CONNECT_TIMEOUT_SECONDS`, `QUERY_DEADLINE_SECONDS` | `60`, `10`, `5`, `90` | Timeouts; keep the deadline above the Ollama timeout |
 | `QUERY_REWRITE_ENABLED`, `QUERY_ROUTING_ENABLED`, `CONTEXT_COMPRESSION_ENABLED`, `REQUIRE_CITATIONS` | `true`, `false`, `true`, `true` | Retrieval pipeline switches |
+| `PII_REDACTION_ENABLED` | `true` | Redact personal information from retrieved chunks (before the LLM) and from answers |
+| `PII_REDACT_AT_INGESTION` | `true` | Redact personal information from uploads before they are embedded and stored |
+| `RAG_PROMPT_VERSION` | `rag_prompt_v2` | Prompt file under `prompts/`. Releases pin the version in `config/rag_release.json`. |
 | `EVALUATION_TENANT_ID` | *(a tenant UUID)* | Tenant whose documents the evaluation searches ([section 14](#14-evaluation-experiments-and-releases)) |
 | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT` | `false`, … | Tracing ([section 16](#16-observability-and-monitoring)). The endpoint must match your account's region. |
 | `LANGSMITH_HIDE_CONTENT` | `true` | Hide questions, documents and answers in traces |
@@ -242,6 +247,8 @@ Open the UI and sign in with your email and password. You are signed out automat
 
 Type a question in the chat box. The answer cites its sources. Open **Retrieved sources** to see each source's file and chunk, its hybrid search score and its rerank score. The **Final context chunks** slider sends between 1 and 10 chunks to the LLM.
 
+Personal information is never shown. Questions asking for it are answered *"I cannot share personal information."*, and any that slips into an answer appears as `[REDACTED_PHONE]`, `[REDACTED_EMAIL]` and so on, with the note *"Personal information was removed from this answer."*
+
 ### Delete documents (editor or admin)
 
 Under **Knowledge base**, expand a document, click **Delete document**, then **Confirm deletion**. This removes it from PostgreSQL and all of its chunks from Qdrant.
@@ -287,7 +294,7 @@ The response has `access_token` (15 minutes), `refresh_token` (keep it secret, n
 | POST | `/auth/refresh` | refresh token | Body `{"refresh_token": "..."}` → a new token pair; the old one stops working |
 | POST | `/auth/logout`, `/auth/logout-all` | signed in | Revoke this session, or all of yours |
 | GET | `/auth/me`, `/auth/sessions` | signed in | Your identity; your active sessions |
-| POST | `/query` | viewer+ | `{"question": "...", "top_k": 3, "conversation_history": [...]}` → answer, sources, contexts, `abstained` |
+| POST | `/query` | viewer+ | `{"question": "...", "top_k": 3, "conversation_history": [...]}` → answer, sources, `abstained`, `pii_redacted`. `retrieved_contexts` (the redacted chunk text) is returned to admins only; other roles get `[]`. |
 | POST | `/ingest` | editor+ | Multipart upload, field `file`; optional `Idempotency-Key` header. 202 + `job_id` |
 | GET | `/ingestion-jobs/{id}` | viewer+ | Job status: `queued`, `processing`, `retrying`, `completed`, `failed` |
 | GET | `/documents`, `/documents/{id}` | viewer+ | Your organization's documents |
@@ -352,6 +359,7 @@ Roles are defined in `app/security/permissions.py`. New users default to **viewe
 - **Refresh tokens** rotate on every use, and only their SHA-256 hash is stored. Reusing a rotated token revokes the whole session family.
 - **Passwords** are hashed with Argon2 and must be at least 12 characters.
 - **Uploads** are checked for extension, size and real file signature.
+- **Personal information** (`app/security/pii.py`) is redacted at three points: uploads before they are embedded and stored (`PII_REDACT_AT_INGESTION`), retrieved chunks before the LLM sees them, and the answer before it is returned (`PII_REDACTION_ENABLED`). It covers emails, phone numbers, card numbers (Luhn-checked), SSN/Aadhaar/PAN, LinkedIn/GitHub/social profile URLs, and values labelled as an address, date of birth or salary/CTC. The prompt (`rag_prompt_v2`) also tells the model to refuse such questions. Raw chunk text is returned by `/query` to admins only. Only counts per entity type are recorded (metric, trace, audit), never the values. Names and unlabelled addresses are not detected (see [Known limitations](#20-known-limitations)).
 - **HTTP hardening:** security headers in the API and at Nginx, restricted CORS, and rate-limited sign-in. Behind Nginx the API trusts `X-Forwarded-For` (uvicorn `--proxy-headers`), so rate limits and audit records see the real client. The API port is never published.
 - **Audit log.** Sign-ins, failures, refreshes, logouts, uploads, deletions, queries, permission denials, cross-tenant attempts and user changes go to `audit_events`. Passwords, tokens, secrets, question text and document contents are never recorded.
 - **Traces and metrics** carry no credentials, question text, document content or raw tenant IDs. LangSmith hides run inputs and outputs by default and labels tenants with an opaque keyed reference. Prometheus labels are low-cardinality only.
@@ -450,8 +458,8 @@ Persistence check: ingest a document, confirm the job completes, count its Postg
 
 The evaluation searches a dedicated tenant with **synthetic data only**:
 
-- Documents: `data/evaluation/corpus/`, five documents about a fictional company.
-- Golden dataset: `data/evaluation/golden_dataset.jsonl`, version 2.0. It holds 24 answerable questions, each answered by one sentence of the corpus, and 6 unanswerable ones that test abstention.
+- Documents: `data/evaluation/corpus/`, six documents about a fictional company. `supplier_contacts.txt` deliberately contains fictitious contact details (reserved `555-01xx` numbers, `example.com` emails) to test PII handling.
+- Golden dataset: `data/evaluation/golden_dataset.jsonl`, version 2.1. It holds 25 answerable questions, each answered by one sentence of the corpus, and 9 unanswerable ones that test abstention. Three of these ask for personal information (category `personal_information`) and must be refused; one answerable question asks a professional fact about the same person, so redaction must not block it.
 
 Set it up once. It needs `EVALUATION_ADMIN_EMAIL` and `EVALUATION_ADMIN_PASSWORD` in `.env`, plus a running API and PostgreSQL:
 
@@ -492,7 +500,7 @@ A run passes only when the dataset is valid, it has at least 20 samples, no samp
 
 ### Compare experiments
 
-Change one variable at a time, for example a prompt (`RAG_PROMPT_VERSION=rag_prompt_v2`, prompts live in `prompts/`) or a retrieval setting. Evaluate on the same dataset, then compare:
+Change one variable at a time, for example a prompt (`RAG_PROMPT_VERSION=rag_prompt_v3`, prompts live in `prompts/`) or a retrieval setting. Evaluate on the same dataset, then compare:
 
 ```powershell
 python -m scripts.compare_experiments reports/evaluation/runs/<baseline>.json reports/evaluation/runs/<candidate>.json
@@ -502,7 +510,7 @@ The scorecard refuses runs on different datasets and lists which major variables
 
 ### Validate and promote a release
 
-`config/rag_release.json` declares the release: names, embedding dimension, retrieval settings and dataset version. Values written as `RECORD_ACTUAL_...` are filled in from the running system; any other value is a pin that must match.
+`config/rag_release.json` declares the release (currently `rag-0.2.0`): names, prompt (`rag_prompt_v2`), embedding dimension, retrieval settings and dataset version (`2.1`). Values written as `RECORD_ACTUAL_...` are filled in from the running system; any other value is a pin that must match.
 
 ```powershell
 python -m scripts.validate_release [--evaluate [--save-baseline]] [--skip-security-tests]
@@ -558,7 +566,8 @@ python -m pytest -v --cov=app --cov-report=term-missing   # with coverage
   - fallbacks and errors;
   - ingestion jobs, duration and queue depth;
   - dependency status;
-  - LLM tokens (`rag_llm_tokens_total`).
+  - LLM tokens (`rag_llm_tokens_total`);
+  - PII redactions per stage and entity type (`rag_pii_redactions_total{stage="ingestion|context|answer", entity="PHONE|EMAIL|..."}`), and refusals of personal-information questions (`rag_evidence_guard_actions_total{action="refused_personal_information"}`).
 
   Tokens are labelled `source="reported"` when Ollama reports them (it does) and `estimated` otherwise. Cost (`rag_llm_estimated_cost_usd_total`) is recorded only for hosted models with `LLM_PRICE_*` set. Local Ollama inference has no per-token price: its cost is hardware, electricity and operations.
 - **Alerts** (`deployment/prometheus/alerts.yml`) set the initial SLO targets: availability, HTTP 5xx under 1%, p95 latency under 5 s (non-query routes) and under 30 s for `/query`, ingestion success of at least 99%, queue backlog and dependency outages. Percentage alerts require a minimum request volume. These are proposed starting targets, not measured service levels. Alert routing (Alertmanager), owners and runbooks are still to be added.
@@ -593,6 +602,9 @@ Actions are pinned to commit SHAs.
 | A query returns 504 `REQUEST_TIMEOUT` | The pipeline took longer than `QUERY_DEADLINE_SECONDS`, usually a slow LLM or Ollama loading the model. Raise the deadline and `OLLAMA_TIMEOUT_SECONDS` together. |
 | A query returns 503 | Ollama or Qdrant is down. Check `/health/ready`. |
 | Answers say "I cannot determine this…" | No relevant document in *your tenant*, or the model gave an uncited answer, which the citation check replaced. |
+| Answers say "I cannot share personal information." or show `[REDACTED_…]` | Working as intended: the question asked for personal data. To allow it (synthetic data only), set `PII_REDACTION_ENABLED=false`. |
+| A document uploaded before PII redaction still has personal data in Qdrant | Ingestion-time redaction applies to new uploads only. Delete and re-upload the document. Answers are protected either way, because chunks are redacted again at query time. |
+| A business number was redacted as `[REDACTED_PHONE]` | A 10–15-digit number grouped like a phone number. Rewrite it in the document (e.g. without separators) or adjust `_is_phone` in `app/security/pii.py`. |
 | Containers cannot reach Ollama | Ollama must listen on the host; containers use `http://host.docker.internal:11434`. |
 | `docker compose up` fails on a secret | Create the files in `deployment/secrets/` ([section 13](#13-docker-compose-deployment)). |
 | Release rejected for "uncommitted changes" | Commit first, then evaluate and validate. The report must come from the committed code. |
@@ -612,7 +624,8 @@ app/
   retrieval/      Hybrid retrieval with tenant/version filters, rewriting, routing, dispatcher,
                   multi-query, compression, evidence guard, orchestrator
   workers/        Ingestion worker: atomic claiming, leases, heartbeats, recovery
-  security/       JWT, passwords, sessions/refresh tokens, RBAC, audit, upload validation, rate limit
+  security/       JWT, passwords, sessions/refresh tokens, RBAC, audit, upload validation, rate limit,
+                  PII redaction (pii.py)
   evaluation/     Dataset loader/validator, runner, RAGAS, regression detector, quality gate, orchestrator
   observability/  Logging, metrics, LangSmith config, MLflow tracking, prompt hashing,
                   evaluation contract, release gate, experiment comparison, LLM usage
@@ -622,7 +635,7 @@ app/
   reranking.py    Cross-encoder reranking
   generation.py   RAG service: retrieval orchestration, prompting, generation, tracing
 config/           rag_release.json (declared release manifest)
-prompts/          Versioned prompt files (rag_prompt_v1.txt is in use)
+prompts/          Versioned prompt files (rag_prompt_v2.txt is in use; v1 is kept for comparison)
 scripts/          Setup, evaluation, release, comparison, preflight and smoke-test scripts
 deployment/       docker-compose.yml, override, nginx/, prometheus/, env/<stage>.env, secrets/ (git-ignored)
 data/evaluation/  Golden dataset and its synthetic corpus
@@ -645,4 +658,5 @@ reports/          Evaluation runs (git-ignored), baselines and release records
 - Behind Nginx, the Streamlit server calls the API itself. Sign-ins through the UI therefore share the frontend container's address for rate limiting.
 - The FastAPI docs page (`/docs`) does not work through the `/api/` prefix; use it directly on the API in development.
 - The evaluation judge defaults to the same 8B model as the generator, so RAGAS scores are noisy. Small differences are not meaningful; the comparison script reports confidence intervals for this reason.
+- PII redaction is pattern-based. It does not detect personal names or addresses without an `Address:` label, and unusual number formats may be missed or, rarely, over-redacted. An NER model such as Microsoft Presidio would be needed for names.
 - `app/hybrid_retrieval.py` and `scripts/ingest_hybrid.py` are older code paths without the tenant filter. Do not use them.

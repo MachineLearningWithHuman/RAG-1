@@ -196,6 +196,7 @@ from langchain_qdrant import (
 from qdrant_client import QdrantClient
 
 from app.core.config import settings
+from app.security.pii import redact_and_record
 
 load_dotenv()
 
@@ -316,6 +317,15 @@ def split_documents(
         length_function=len,
         add_start_index=True,
     )
+
+    # Personal information is removed before splitting (so a phone
+    # number cannot straddle two chunks), embedding and storage: it
+    # never reaches Qdrant. start_index refers to the redacted text.
+    if settings.PII_REDACT_AT_INGESTION:
+        for document in documents:
+            document.page_content, _ = redact_and_record(
+                document.page_content, stage="ingestion"
+            )
 
     chunks = splitter.split_documents(documents)
 

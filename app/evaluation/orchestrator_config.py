@@ -26,7 +26,7 @@ class EvaluationConfig:
     # A sample whose RAG call or metric scoring failed is a failure of
     # the run, never silently dropped from the averages.
     max_failed_samples: int = 0
-    dataset_version: str = "2.0"
+    dataset_version: str = "2.1"
     rag_version: str = "1.0"
     # Chunks given to the generator for each question.
     top_k: int = 3

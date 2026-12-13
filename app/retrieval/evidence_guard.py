@@ -1,6 +1,7 @@
 """Last checks around generation: only the caller's tenant's chunks
 reach the prompt, and an answer that cites no supplied source is
-replaced by an abstention.
+replaced by an abstention. (PII is redacted separately, in
+app/security/pii.py.)
 
 Retrieval already filters by tenant and active version; the tenant
 check here is defence in depth before compression and generation. A
@@ -16,6 +17,10 @@ from app.observability.metrics import EVIDENCE_GUARD_ACTIONS
 logger = logging.getLogger(__name__)
 
 ABSTENTION = "I cannot determine this from the available documents."
+
+# The prompt's answer to a request for personal information (phone,
+# email, address, salary, ...). Like the abstention it needs no citation.
+PII_REFUSAL = "I cannot share personal information."
 
 _CITATION = re.compile(r"\[S(\d+)\]")
 
@@ -47,14 +52,24 @@ def is_abstention(answer: str) -> bool:
     return "cannot determine this from the available documents" in answer.lower()
 
 
+def is_pii_refusal(answer: str) -> bool:
+    return "cannot share personal information" in answer.lower()
+
+
 def enforce_grounding(answer: str, source_count: int) -> tuple[str, bool]:
     """(answer, abstained).
 
     The prompt requires a [S#] citation for every claim. An answer with
     no citation, or one citing a source that was never supplied, is not
     grounded in the retrieved evidence, so the abstention is returned
-    instead of it.
+    instead of it. A refusal to share personal information is returned
+    as the plain refusal (any other text the model added is dropped) and
+    counts as an abstention.
     """
+
+    if is_pii_refusal(answer):
+        EVIDENCE_GUARD_ACTIONS.labels(action="refused_personal_information").inc()
+        return PII_REFUSAL, True
 
     if is_abstention(answer):
         return answer, True

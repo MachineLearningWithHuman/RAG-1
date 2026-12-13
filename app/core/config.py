@@ -101,6 +101,17 @@ class Settings:
         "REQUIRE_CITATIONS", "true"
     ).strip().lower() in ("1", "true", "yes", "on")
 
+    # Personal information (app/security/pii.py). Query time: retrieved
+    # chunks are redacted before the LLM sees them and the answer before
+    # it is returned. Ingestion: parsed text is redacted before it is
+    # embedded and stored, so new uploads never put PII into Qdrant.
+    PII_REDACTION_ENABLED: bool = os.getenv(
+        "PII_REDACTION_ENABLED", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    PII_REDACT_AT_INGESTION: bool = os.getenv(
+        "PII_REDACT_AT_INGESTION", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
+
     # Hosted-model prices (USD per million tokens) for cost estimates.
     # Leave unset for local models (Ollama): no per-token price exists.
     LLM_PRICE_INPUT_USD_PER_MTOK: float | None = _optional_float("LLM_PRICE_INPUT_USD_PER_MTOK")

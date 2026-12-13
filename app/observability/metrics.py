@@ -90,7 +90,16 @@ EVIDENCE_GUARD_ACTIONS = Counter(
     "rag_evidence_guard_actions_total",
     "Answers replaced by an abstention, and chunks dropped before generation",
     # abstained_uncited | abstained_invalid_citation | dropped_foreign_chunk
+    # | refused_personal_information
     ["action"],
+)
+
+PII_REDACTIONS = Counter(
+    "rag_pii_redactions_total",
+    "Personal information replaced by a [REDACTED_*] tag (never the value)",
+    # stage: ingestion | context | answer
+    # entity: EMAIL | PHONE | CARD | NATIONAL_ID | PROFILE_URL | DOB | ADDRESS | SALARY
+    ["stage", "entity"],
 )
 
 RAG_ERRORS = Counter(

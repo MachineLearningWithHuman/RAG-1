@@ -110,7 +110,7 @@ def test_metadata_has_no_secrets_or_raw_ids(monkeypatch):
     text = repr(metadata)
     assert "super-secret" not in text and TENANT not in text
     assert metadata["model"] == "llama3.1:8b"
-    assert metadata["prompt_version"] == "rag_prompt_v1"
+    assert metadata["prompt_version"] == "rag_prompt_v2"
     assert metadata["app_version"] == langsmith_config.APP_VERSION
     assert metadata["retrieval_rerank_k"] == 3
 
@@ -161,7 +161,7 @@ def test_request_has_a_root_trace_with_metadata_and_stage_spans(rag):
 
     root = next(run for run in posted if run["name"] == "enterprise_rag_query")
     metadata = root["extra"]["metadata"]
-    assert metadata["prompt_version"] == "rag_prompt_v1"
+    assert metadata["prompt_version"] == "rag_prompt_v2"
     assert metadata["tenant_ref"] == tenant_reference(TENANT)
     assert "rag" in root["tags"] and "cross-encoder" in root["tags"]
     assert root["inputs"] == {"question_chars": len(QUESTION), "top_k": 1}

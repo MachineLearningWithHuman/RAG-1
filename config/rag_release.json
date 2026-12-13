@@ -1,5 +1,5 @@
 {
-  "release_id": "rag-0.1.0",
+  "release_id": "rag-0.2.0",
   "environment": "development",
   "generator": {
     "provider": "ollama",
@@ -19,12 +19,12 @@
     "final_k": 3
   },
   "prompt": {
-    "name": "rag_prompt_v1",
-    "version": "1",
+    "name": "rag_prompt_v2",
+    "version": "2",
     "sha256": "RECORD_ACTUAL_PROMPT_HASH"
   },
   "evaluation": {
-    "dataset_version": "2.0",
+    "dataset_version": "2.1",
     "status": "pending"
   }
 }

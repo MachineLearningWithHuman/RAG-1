@@ -840,6 +840,9 @@ for message in st.session_state.messages:
 
         if message["role"] == "assistant":
 
+            if message.get("pii_redacted"):
+                st.caption("Personal information was removed from this answer.")
+
             st.caption(
                 f"Retrieval: {message.get('retrieval_method', 'unknown')}"
             )
@@ -922,6 +925,9 @@ if question:
 
                 st.markdown(answer)
 
+                if result.get("pii_redacted"):
+                    st.caption("Personal information was removed from this answer.")
+
                 st.caption(
                     f"Retrieval: {result.get('retrieval_method')}"
                     f" | Candidates: {result.get('candidates_retrieved')}"
@@ -960,6 +966,7 @@ if question:
                     "retrieval_method": result.get(
                         "retrieval_method"
                     ),
+                    "pii_redacted": result.get("pii_redacted", False),
                 })
 
             except requests.RequestException as exc:

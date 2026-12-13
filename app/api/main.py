@@ -347,6 +347,8 @@ class QueryRequest(BaseModel):
 class QueryResponse(BaseModel):
     answer: str
     sources: list[dict[str, Any]]
+    # Chunk text the answer was generated from (PII-redacted). Returned
+    # to admins only; empty for editors and viewers.
     retrieved_contexts: list[str]
     retrieval_method: str
     # True when the reranker failed and the hybrid ranking was used.
@@ -356,8 +358,11 @@ class QueryResponse(BaseModel):
     query_rewritten: bool = False
     # Retrieval strategy used when query routing is enabled, else None.
     routing_strategy: str | None = None
-    # True when the answer is the abstention ("I cannot determine ...").
+    # True when the answer is the abstention ("I cannot determine ...")
+    # or the refusal to share personal information.
     abstained: bool = False
+    # True when personal information was redacted from the answer.
+    pii_redacted: bool = False
     candidates_retrieved: int
     final_context_count: int
 
@@ -516,14 +521,25 @@ async def query_rag(
                 "final_context_count": result.get(
                     "final_context_count", 0
                 ),
+                # Counts only, never the redacted values.
+                "pii_redactions_context": (
+                    result.get("pii_redactions") or {}
+                ).get("context", 0),
+                "pii_redactions_answer": (
+                    result.get("pii_redactions") or {}
+                ).get("answer", 0),
             },
         )
 
         return QueryResponse(
             answer=result.get("answer", ""),
             sources=result.get("sources", []),
-            retrieved_contexts=result.get(
-                "retrieved_contexts", []
+            # Raw chunk text is for admins (debugging retrieval); other
+            # roles get the answer and source metadata only.
+            retrieved_contexts=(
+                result.get("retrieved_contexts", [])
+                if current_user["role"] == "admin"
+                else []
             ),
             retrieval_method=result.get(
                 "retrieval_method", "unknown"
@@ -532,6 +548,7 @@ async def query_rag(
             query_rewritten=result.get("query_rewritten", False),
             routing_strategy=result.get("routing_strategy"),
             abstained=result.get("abstained", False),
+            pii_redacted=result.get("pii_redacted", False),
             candidates_retrieved=result.get(
                 "candidates_retrieved", 0
             ),

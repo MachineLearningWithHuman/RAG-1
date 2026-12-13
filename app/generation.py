@@ -244,6 +244,7 @@ from app.retrieval.evidence_guard import (
     ABSTENTION,
     enforce_grounding,
 )
+from app.security.pii import redact_and_record
 from app.retrieval.orchestration_config import RetrievalConfig
 from app.retrieval.orchestrator import AdvancedRetrievalOrchestrator
 
@@ -252,9 +253,10 @@ load_dotenv()
 
 # Bump whenever SYSTEM_PROMPT or PROMPT changes: traces, evaluation
 # reports and experiments are compared per prompt version.
-# RAG_PROMPT_VERSION selects another prompt file for an experiment
-# (e.g. rag_prompt_v2); the release manifest pins the released one.
-PROMPT_VERSION = os.getenv("RAG_PROMPT_VERSION", "rag_prompt_v1")
+# RAG_PROMPT_VERSION selects another prompt file for an experiment;
+# the release manifest pins the released one. v2 adds the personal
+# information rules and forbids copying the context's Source/Content lines.
+PROMPT_VERSION = os.getenv("RAG_PROMPT_VERSION", "rag_prompt_v2")
 
 # The system prompt lives in prompts/<PROMPT_VERSION>.txt; its SHA-256
 # identifies the exact prompt in traces, evaluations and releases.
@@ -453,12 +455,15 @@ class RAGGeneration:
                 "sources": [],
                 "retrieved_contexts": [],
                 "final_context_count": 0,
+                "pii_redacted": False,
+                "pii_redactions": {"context": 0, "answer": 0},
             }
 
         # Stage 2: Construct evidence context and source metadata
         context_parts = []
         sources = []
         retrieved_contexts = []
+        context_redactions = 0
 
         for final_rank, document in enumerate(retrieval.documents, start=1):
 
@@ -479,6 +484,13 @@ class RAGGeneration:
                 default=None
             )
 
+            # PII never reaches the LLM, also for chunks indexed before
+            # ingestion-time redaction existed.
+            content = document.content
+            if settings.PII_REDACTION_ENABLED:
+                content, redacted = redact_and_record(content, stage="context")
+                context_redactions += redacted
+
             context_parts.append(
                 f"""
 [{source_id}]
@@ -486,11 +498,11 @@ Source: {source_name}
 Character index: {start_index}
 
 Content:
-{document.content}
+{content}
 """
             )
 
-            retrieved_contexts.append(document.content)
+            retrieved_contexts.append(content)
 
             sources.append({
                 "source_id": source_id,
@@ -545,6 +557,12 @@ Content:
         if settings.REQUIRE_CITATIONS:
             answer, abstained = enforce_grounding(answer, len(sources))
 
+        # Stage 5: Last line of defence: personal information the model
+        # still produced (or reconstructed) is redacted from the answer.
+        answer_redactions = 0
+        if settings.PII_REDACTION_ENABLED:
+            answer, answer_redactions = redact_and_record(answer, stage="answer")
+
         return {
             **result,
             "answer": answer,
@@ -553,6 +571,11 @@ Content:
             "retrieved_contexts": retrieved_contexts,
             "final_context_count": len(sources),
             "llm_usage": usage,
+            "pii_redacted": answer_redactions > 0,
+            "pii_redactions": {
+                "context": context_redactions,
+                "answer": answer_redactions,
+            },
         }
 
 
@@ -573,6 +596,10 @@ def _trace_summary(result: dict) -> dict:
         "query_rewritten": result.get("query_rewritten"),
         "rerank_fallback_used": result.get("fallback_used"),
         "context_characters": meta.get("context_characters"),
+        **{
+            f"pii_redactions_{stage}": count
+            for stage, count in (result.get("pii_redactions") or {}).items()
+        },
         **{
             key: (result.get("llm_usage") or {}).get(key)
             for key in ("input_tokens", "output_tokens", "token_source")

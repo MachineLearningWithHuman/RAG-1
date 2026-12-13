@@ -340,6 +340,24 @@ Each step lists what you asked for, then what was done.
 
 **"update all the md files":** updated `README.md`, `CLAUDE.md`, this file, `load_tests/README.md` and `deployment/secrets/README.md`.
 
+### 15. Personal information in answers
+
+**Walkthroughs:** the API endpoints, a step-by-step local run, checking from Streamlit, the monitoring endpoints and MLflow (explained only, no file changes).
+
+**The problem (from a UI screenshot):** asked for a phone number from an uploaded resume, the assistant returned it. The only check on answers was `enforce_grounding`, which verifies citations, not content. `/query` also returned the full chunk text (`retrieved_contexts`) to every role. One answer also copied the context's `Source:` / `Content:` lines.
+
+**"do all these changes":** four layers plus supporting changes:
+- New `app/security/pii.py` with regex redaction (`[REDACTED_<ENTITY>]` tags, counts only).
+- Redaction at ingestion (before splitting), of each chunk before the LLM, and of the answer.
+- `/query` returns `retrieved_contexts` to admins only and adds `pii_redacted`; the UI shows a note.
+- Prompt `rag_prompt_v2` (the file existed but was empty): generic assistant, personal-information rules, no copying of context lines. It is now the default and is pinned in the release manifest.
+- `PII_REFUSAL` ("I cannot share personal information.") passes the evidence guard as an abstention.
+- Settings `PII_REDACTION_ENABLED` and `PII_REDACT_AT_INGESTION`, and metric `rag_pii_redactions_total{stage, entity}`.
+- Evaluation: fictitious `supplier_contacts.txt` and 4 new golden questions; dataset v2.1, release `rag-0.2.0`.
+- Tests: 33 unit tests and 2 security tests.
+
+**"update all the md files":** `README.md`, `CLAUDE.md` and this file. `load_tests/README.md` and `deployment/secrets/README.md` are unaffected.
+
 ---
 
 ## Part 2: Files changed, why, and where
@@ -516,6 +534,28 @@ Each step lists what you asked for, then what was done.
 | `app/evaluation/metrics.py` and `tests/test_rag_metrics.py` | Created empty at your request; you filled them in |
 | `evaluation_results/metrics.json` | Created empty at your request; now holds the metrics the quality gate reads |
 
+### Personal information (session 15)
+
+| File | What and why | Where now |
+|---|---|---|
+| `app/security/pii.py` (new) | Regex redaction: email, phone (10–15 digits, group checks against number lists, dates and ISBNs), Luhn-checked cards, SSN/Aadhaar/PAN, profile URLs, labelled DOB/address/salary | `redact_pii` L112, `redact_and_record` L157 |
+| `app/core/config.py` | `PII_REDACTION_ENABLED`, `PII_REDACT_AT_INGESTION` (both default true) | L108, L111 |
+| `app/observability/metrics.py` | `rag_pii_redactions_total{stage, entity}` | `PII_REDACTIONS` L97 |
+| `app/retrieval/evidence_guard.py` | `PII_REFUSAL` is kept and counted as an abstention (`refused_personal_information`) | `PII_REFUSAL` L23, `is_pii_refusal` L55 |
+| `app/generation.py` | Default prompt `rag_prompt_v2`; chunks redacted before the LLM; answer redacted after the evidence guard; `pii_redacted` and `pii_redactions` in the result and trace (counts only) | L259, L491, L564, L600 |
+| `app/ingestion.py` | Parsed text redacted before splitting, so no PII reaches Qdrant | `split_documents` L327 |
+| `app/api/main.py` | `QueryResponse.pii_redacted`; `retrieved_contexts` for admins only; redaction counts in the `rag.query` audit event | L365, L525, L541 |
+| `app/ui/streamlit_app.py` | "Personal information was removed from this answer." under redacted answers | L843, L928, L969 |
+| `prompts/rag_prompt_v2.txt` | Was empty; now the v1 rules plus personal-information rules and "never copy Source/Content lines" | whole file |
+| `config/rag_release.json` | `rag-0.2.0`, prompt `rag_prompt_v2` (version 2), dataset `2.1` | — |
+| `app/evaluation/orchestrator_config.py` | `dataset_version` `2.1` | — |
+| `data/evaluation/corpus/supplier_contacts.txt` (new) | Fictitious contacts (`555-01xx`, `example.com`) to test PII handling | — |
+| `data/evaluation/golden_dataset.jsonl` | v2.1: HSC-031 (answerable: a job role), HSC-032–034 (phone, email, salary: must be refused) | last 4 lines |
+| `.env.example` | The two PII settings; `RAG_PROMPT_VERSION=rag_prompt_v2` | — |
+| `tests/test_pii_redaction.py` (new) | Each entity, business text left alone, zero false positives on the evaluation data, metric, refusal, pipeline (LLM never sees PII, answer redacted, switch off), ingestion | 202 lines |
+| `tests/security/test_query_pii.py` (new) | Admin gets `retrieved_contexts`; viewer and editor get `[]` | 58 lines |
+| `tests/test_langsmith_tracing.py` | Expected prompt version is now `rag_prompt_v2` | L113, L164 |
+
 ### Database changes made directly (not in files)
 
 - `ALTER TABLE documents ADD tenant_id, owner_user_id`, with the existing row backfilled to the admin (approved with "yes").
@@ -552,6 +592,9 @@ Each step lists what you asked for, then what was done.
 | Prometheus alert rules (`promtool check rules`) | 7 rules, all inactive |
 | Token metrics | `source="reported"` from Ollama |
 | Deployment preflight | All 4 checks pass |
+| PII redaction on the evaluation corpus and golden dataset (session 15) | 0 false positives |
+| Full suite after the PII work | 420 passed, 1 skipped. An earlier run had 2 intermittent failures in the job-claiming and worker-recovery timing tests; the worker-recovery one also fails on the code before the change |
+| New PII tests (`test_pii_redaction.py`, `security/test_query_pii.py`, updated tracing tests) | 46 of 46 |
 
 ## Part 4: Open items
 
@@ -571,4 +614,10 @@ Each step lists what you asked for, then what was done.
 - Production HTTPS at Nginx, Alertmanager routing, and a secrets manager are not set up; the Compose stack is development-grade.
 - Behind Nginx, UI sign-ins share the frontend container's address for the login rate limit, and `/docs` doesn't work under `/api/`.
 - The RAGAS judge is the generator model (`llama3.1:8b`), so scores are noisy.
+- **PII follow-ups (session 15):**
+  - Delete and re-upload documents indexed before ingestion-time redaction (e.g. the resume), so their PII leaves Qdrant. Answers are already protected by query-time redaction.
+  - Rebuild and restart the Docker `api`, `worker` and `frontend` images, or restart local uvicorn, the worker and Streamlit.
+  - Re-ingest the evaluation corpus (`supplier_contacts.txt` is new), run the evaluation and create a new baseline for dataset v2.1.
+  - Redaction is regex-only: no personal names, no unlabelled addresses. Consider Presidio.
+- `tests/reliability/test_worker_recovery.py::test_killed_worker_job_is_recovered_and_fenced` fails intermittently on timing, including on code before session 15.
 - Integration-test uploads leave their file in the `uploaded-documents` volume (the rows and vectors are deleted).
